@@ -1024,15 +1024,17 @@ class P2PNode:
                     logger.warning(f"Response envelope verification failed from {host}:{port}: {reason}")
                     return None
                 if isinstance(unwrapped, dict):
-                    # Attach signed envelope receipt for non-repudiation proof (F17)
-                    unwrapped['_envelope'] = {
+                    # Copy unwrapped payload before attaching _envelope receipt to avoid circular references during JSON serialization
+                    result = dict(unwrapped)
+                    result['_envelope'] = {
                         'sender_id': response.get('sender_id'),
                         'public_key': response.get('public_key'),
                         'timestamp': response.get('timestamp'),
                         'nonce': response.get('nonce'),
-                        'payload': response.get('payload'),
+                        'payload': dict(unwrapped),
                         'signature': response.get('signature')
                     }
+                    return result
                 return unwrapped
 
             return response

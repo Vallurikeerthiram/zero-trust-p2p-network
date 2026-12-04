@@ -213,6 +213,45 @@ class TestLocalMultiNodeMesh:
             assert n3.reputation.is_provider_quarantined(n1.peer_id, "tampered.bin")
             assert n3.reputation.get_trust_score(n1.peer_id) < 50
 
+            # Honest peer Node_2 must also receive the cryptographically verified CORRUPTION_ALERT
+            deadline = time.time() + 5.0
+            while time.time() < deadline:
+                if len(n2.security_alerts) >= 1 and n2.reputation.is_provider_quarantined(n1.peer_id, "tampered.bin"):
+                    break
+                time.sleep(0.1)
+            assert len(n2.security_alerts) >= 1
+            assert n2.reputation.is_provider_quarantined(n1.peer_id, "tampered.bin")
+            assert n2.reputation.get_trust_score(n1.peer_id) < 50
+
+            # Mirror user flow: Node_2 already pulled local_doc.bin cleanly, then Node_2 tampers it,
+            # and Node_3 pulls from [Node_1, Node_2]. Node_3 catches Node_2, fails over to Node_1,
+            # and broadcasts alert so Node_1 also quarantines Node_2.
+            n2.set_corrupted_chunks("local_doc.bin", [0, 1])
+            providers_for_doc = [
+                ("127.0.0.1", p2, n2.peer_id, "Node_2"),
+                ("127.0.0.1", p1, n1.peer_id, "Node_1"),
+            ]
+            fut_failover = asyncio.run_coroutine_threadsafe(
+                n3.download_file_from_swarm(
+                    "local_doc.bin",
+                    providers_for_doc,
+                    root,
+                    finfo["total_chunks"],
+                    file_id=root,
+                ),
+                n3.loop,
+            )
+            assert fut_failover.result(timeout=15.0) is True
+            assert n3.reputation.is_provider_quarantined(n2.peer_id, "local_doc.bin")
+
+            deadline = time.time() + 5.0
+            while time.time() < deadline:
+                if n1.reputation.is_provider_quarantined(n2.peer_id, "local_doc.bin"):
+                    break
+                time.sleep(0.1)
+            assert len(n1.security_alerts) >= 1
+            assert n1.reputation.is_provider_quarantined(n2.peer_id, "local_doc.bin")
+
             # Cross-thread stop() closes socket promptly
             n1.stop()
             deadline = time.time() + 3.0

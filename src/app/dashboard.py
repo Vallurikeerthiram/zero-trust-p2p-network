@@ -871,7 +871,7 @@ with tab_peer:
                     corrupted_chunks = node.get_corrupted_chunks(f)
                     is_tampering = len(corrupted_chunks) > 0
                 
-                    status_badge = f"🚨 TAMPERING (Chunks: {sorted(list(corrupted_chunks))})" if is_tampering else "Normal"
+                    status_badge = f"🚨 TAMPERED (Chunks: {sorted(list(corrupted_chunks))})" if is_tampering else "Normal"
                     with st.expander(f"😈 Adversarial Mode [{status_badge}]"):
                         st.markdown("*Simulate an attacker by serving corrupted/poisoned chunks to peers:*")
                     
