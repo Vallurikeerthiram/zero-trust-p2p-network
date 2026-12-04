@@ -5,6 +5,7 @@ import os
 import sys
 import json
 import io
+import socket
 from streamlit_autorefresh import st_autorefresh
 
 # Add project root to sys.path
@@ -16,7 +17,9 @@ from src.core.device_registry import (
     get_device_fingerprint,
     parse_device_type,
     get_known_device,
-    register_device
+    register_device,
+    load_devices,
+    save_devices
 )
 
 try:
@@ -68,7 +71,97 @@ def get_p2p_node(host, port, db_path, storage_dir, name, advertise_host=None, en
     threading.Thread(target=start_node_in_background, daemon=True).start()
     return node
 
+
+def get_unique_active_peers(node):
+    """
+    Returns a deduplicated list of active external peers connected to this node.
+    - Purges dead / closed peer ports from node.peers
+    - Filters out self (node.peer_id)
+    - Deduplicates across loopback (127.0.0.1) and LAN IP addresses
+    - Deduplicates by device IP / peer_id so each physical person is counted exactly once
+    """
+    devices_db = load_devices() if IS_HUB_MODE else {}
+    peer_to_device = {}
+    for dev_k, rec in devices_db.items():
+        if isinstance(rec, dict) and rec.get("peer_id"):
+            peer_to_device[rec["peer_id"]] = rec.get("client_ip") or dev_k
+
+    self_peer_id = getattr(node, "peer_id", "")
+    unique_peers = {}
+
+    # Prune closed / disconnected local ports from node.peers
+    for p_key in list(node.peers.keys()):
+        p_host = p_key[0] if isinstance(p_key, (tuple, list)) else str(p_key)
+        p_port = p_key[1] if isinstance(p_key, (tuple, list)) else 0
+        if p_port and (p_host in ("127.0.0.1", "localhost", "0.0.0.0") or p_host == ADVERTISE_HOST):
+            try:
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                    s.settimeout(0.04)
+                    if s.connect_ex(('127.0.0.1', p_port)) != 0:
+                        del node.peers[p_key]
+                        continue
+            except Exception:
+                pass
+
+    for p_key, p_val in list(node.peers.items()):
+        p_host = p_key[0] if isinstance(p_key, (tuple, list)) else str(p_key)
+        p_port = p_key[1] if isinstance(p_key, (tuple, list)) else 0
+
+        if isinstance(p_val, dict):
+            p_id = str(p_val.get("peer_id") or p_val.get("id") or "")
+            raw_name = str(p_val.get("username") or p_val.get("node_name") or p_val.get("name") or p_val.get("sender_name") or "")
+        elif isinstance(p_val, (tuple, list)):
+            p_id = str(p_val[0]) if len(p_val) > 0 else ""
+            raw_name = str(p_val[1]) if len(p_val) > 1 else ""
+        else:
+            p_id = str(p_val)
+            raw_name = ""
+
+        if not p_id or p_id == self_peer_id:
+            continue
+
+        dev_ip = peer_to_device.get(p_id)
+        if dev_ip in ("127.0.0.1", "localhost") and p_id == self_peer_id:
+            continue
+
+        clean_name = raw_name if (raw_name and raw_name.strip() and raw_name != "Unknown") else f"Node_{p_port}"
+
+        # Deduplication key: Use remote client_ip if known, otherwise peer_id
+        # This guarantees 1 physical device on Wi-Fi = exactly 1 user online
+        if dev_ip and dev_ip not in ("127.0.0.1", "localhost", "unknown"):
+            dedup_key = f"dev_{dev_ip}"
+        else:
+            dedup_key = f"pid_{p_id}"
+
+        if dedup_key not in unique_peers:
+            unique_peers[dedup_key] = {
+                "host": p_host,
+                "port": p_port,
+                "peer_id": p_id,
+                "username": clean_name
+            }
+        else:
+            existing = unique_peers[dedup_key]
+            if existing["host"] in ("127.0.0.1", "localhost") and p_host not in ("127.0.0.1", "localhost"):
+                existing["host"] = p_host
+            if existing["username"].startswith("Node_") and not clean_name.startswith("Node_"):
+                existing["username"] = clean_name
+            if p_port:
+                existing["port"] = p_port
+
+    return list(unique_peers.values())
+
+
 if IS_HUB_MODE:
+    # Handle user who explicitly left the network
+    if st.session_state.get("has_exited_network", False):
+        st.title("🛡️ Zero-Trust P2P Swarm Hub")
+        st.info("👋 You have left the network.")
+        if st.button("🚀 Rejoin Network Now", type="primary"):
+            st.session_state.pop("has_exited_network", None)
+            st.rerun()
+        st.stop()
+
     # Extract Client IP, User-Agent, and Persistent Query Token
     client_ip = getattr(st.context, "ip_address", None)
     if not client_ip and hasattr(st, "context") and hasattr(st.context, "headers"):
@@ -83,13 +176,25 @@ if IS_HUB_MODE:
     if hasattr(st, "context") and hasattr(st.context, "headers"):
         user_agent = st.context.headers.get("user-agent", "")
 
-    dev_token = st.query_params.get("dev", "")
-    device_key = get_device_fingerprint(client_ip, user_agent, token=dev_token)
+    # For remote Wi-Fi devices, bind directly to their stable client IP
+    if client_ip and client_ip not in ("127.0.0.1", "localhost", "unknown"):
+        device_key = f"ip_{client_ip.replace('.', '_')}"
+    else:
+        dev_token = st.query_params.get("dev", "")
+        device_key = get_device_fingerprint(client_ip, user_agent, token=dev_token)
+
     known_record = get_known_device(device_key)
+    if not known_record and client_ip and client_ip not in ("127.0.0.1", "localhost", "unknown"):
+        all_devs = load_devices()
+        for k, rec in all_devs.items():
+            if isinstance(rec, dict) and rec.get("client_ip") == client_ip:
+                known_record = rec
+                break
+
     detected_dev_type = parse_device_type(user_agent)
 
-    # Auto-resume session if device is already known and user hasn't explicitly clicked switch user
-    if "session_node" not in st.session_state and known_record and not st.session_state.get("switch_user", False):
+    # Auto-resume session if device is already known and user hasn't left
+    if "session_node" not in st.session_state and known_record and not st.session_state.get("has_exited_network", False):
         clean_name = known_record["username"]
         session_port = get_free_port(8020, 8950)
         register_node_port(session_port)
@@ -236,17 +341,22 @@ with st.sidebar:
     st.caption(f"Full Peer ID: `{node.peer_id}`")
 
     if IS_HUB_MODE and "session_node" in st.session_state:
-        if st.button("🔄 Switch User / Identity", use_container_width=True):
-            st.session_state["switch_user"] = True
-            node.stop()
-            unregister_node_port(PORT)
-            del st.session_state["session_node"]
-            st.rerun()
-
         if st.button("🔴 Exit Network / Leave", use_container_width=True, type="secondary"):
             node.stop()
             unregister_node_port(PORT)
-            del st.session_state["session_node"]
+            dev_k = st.session_state.get("device_key")
+            if dev_k:
+                devs = load_devices()
+                if dev_k in devs:
+                    del devs[dev_k]
+                    save_devices(devs)
+                for dk, dv in list(devs.items()):
+                    if isinstance(dv, dict) and dv.get("peer_id") == getattr(node, "peer_id", None):
+                        del devs[dk]
+                        save_devices(devs)
+            st.query_params.clear()
+            st.session_state["has_exited_network"] = True
+            st.session_state.pop("session_node", None)
             st.toast("👋 You have left the network.")
             st.rerun()
 
@@ -268,7 +378,8 @@ tab_host, tab_peer = st.tabs(["👑 Swarm Server & Host Command Center", "📁 P
 with tab_host:
     # 1. Host KPI Metrics Bar
     m_col1, m_col2, m_col3, m_col4 = st.columns(4)
-    active_peers_count = len(node.peers)
+    active_peers_list = get_unique_active_peers(node)
+    active_peers_count = len(active_peers_list)
     total_files_count = len(node.get_network_files()) + len(node.available_files)
     alerts_count = len(node.security_alerts)
     lan_ip = get_lan_ip()
@@ -293,43 +404,14 @@ with tab_host:
         st.subheader("🖥️ Live Connected Devices & Peer Roster")
         st.caption("All phones, tablets, and computers currently active in your zero-trust swarm:")
 
-        # Deduplicate peers by cryptographic peer_id (prevents duplicate loopback entries)
-        unique_host_peers = {}
-        for p_key, p_val in node.peers.items():
-            p_host = p_key[0] if isinstance(p_key, (tuple, list)) else str(p_key)
-            p_port = p_key[1] if isinstance(p_key, (tuple, list)) else 0
-            if isinstance(p_val, (tuple, list)):
-                p_id = p_val[0]
-                p_name = p_val[1] if len(p_val) > 1 and p_val[1] != "Unknown" else f"Node_{p_port}"
-            elif isinstance(p_val, dict):
-                p_id = p_val.get("peer_id", "")
-                p_name = p_val.get("username") or p_val.get("node_name") or f"Node_{p_port}"
-            else:
-                p_id = str(p_val)
-                p_name = f"Node_{p_port}"
-            if not p_id or p_id == node.peer_id:
-                continue
-            existing = unique_host_peers.get(p_id)
-            if not existing:
-                unique_host_peers[p_id] = (p_host, p_port, p_id, p_name)
-            elif existing[0] in ("127.0.0.1", "localhost") and p_host not in ("127.0.0.1", "localhost"):
-                unique_host_peers[p_id] = (p_host, p_port, p_id, p_name)
-        active_peers_list = list(unique_host_peers.values())
         if not active_peers_list:
             st.info("👋 No external devices connected yet. Friends on your Wi-Fi can scan the QR code on the right to join!")
         else:
-            for p_key, p_val in active_peers_list:
-                p_host = p_key[0] if isinstance(p_key, (tuple, list)) else str(p_key)
-                p_port = p_key[1] if isinstance(p_key, (tuple, list)) else 0
-                if isinstance(p_val, (tuple, list)):
-                    p_id = p_val[0]
-                    p_name = p_val[1] if len(p_val) > 1 and p_val[1] != "Unknown" else f"Node_{p_port}"
-                elif isinstance(p_val, dict):
-                    p_id = p_val.get("peer_id", "")
-                    p_name = p_val.get("username") or p_val.get("node_name") or f"Node_{p_port}"
-                else:
-                    p_id = str(p_val)
-                    p_name = f"Node_{p_port}"
+            for p_info in active_peers_list:
+                p_host = p_info["host"]
+                p_port = p_info["port"]
+                p_id = p_info["peer_id"]
+                p_name = p_info["username"]
 
                 trust = node.reputation.get_trust_score(p_id)
                 is_bl = node.reputation.is_blacklisted(p_id)
@@ -462,52 +544,16 @@ with tab_peer:
 
         st.write("Peers discovered in the swarm:")
     
-        # Deduplicate peers by cryptographic peer_id (prevents duplicate loopback entries)
-        unique_col_peers = {}
-        for peer_key, peer_val in node.peers.items():
-            if isinstance(peer_key, (tuple, list)) and len(peer_key) == 2:
-                peer_host, peer_port = peer_key[0], peer_key[1]
-            else:
-                peer_host, peer_port = str(peer_key), 0
-            if isinstance(peer_val, dict):
-                p_id = str(peer_val.get('peer_id') or peer_val.get('id') or "")
-                raw_name = str(peer_val.get('username') or peer_val.get('node_name') or peer_val.get('name') or peer_val.get('sender_name') or "")
-            elif isinstance(peer_val, (tuple, list)):
-                p_id = str(peer_val[0]) if len(peer_val) > 0 else ""
-                raw_name = str(peer_val[1]) if len(peer_val) > 1 else ""
-            else:
-                p_id = str(peer_val)
-                raw_name = ""
-            if not p_id or p_id == node.peer_id:
-                continue
-            peer_name = raw_name if (raw_name and raw_name.strip() and raw_name != "Unknown") else f"Node_{peer_port}"
-            existing = unique_col_peers.get(p_id)
-            if not existing:
-                unique_col_peers[p_id] = ((peer_host, peer_port), (p_id, peer_name))
-            elif existing[0][0] in ("127.0.0.1", "localhost") and peer_host not in ("127.0.0.1", "localhost"):
-                unique_col_peers[p_id] = ((peer_host, peer_port), (p_id, peer_name))
-        active_peers = list(unique_col_peers.values())  # [((host, port), (peer_id, peer_name)), ...]
-    
+        active_peers = get_unique_active_peers(node)
+
         if not active_peers:
             st.info("Searching for peers... (They will appear here automatically)")
         else:
-            for peer_key, peer_val in active_peers:
-                if isinstance(peer_key, (tuple, list)) and len(peer_key) == 2:
-                    peer_host, peer_port = peer_key[0], peer_key[1]
-                else:
-                    peer_host, peer_port = str(peer_key), 0
-
-                if isinstance(peer_val, dict):
-                    peer_id = str(peer_val.get('peer_id') or peer_val.get('id') or "")
-                    raw_name = str(peer_val.get('username') or peer_val.get('node_name') or peer_val.get('name') or peer_val.get('sender_name') or "")
-                elif isinstance(peer_val, (tuple, list)):
-                    peer_id = str(peer_val[0]) if len(peer_val) > 0 else ""
-                    raw_name = str(peer_val[1]) if len(peer_val) > 1 else ""
-                else:
-                    peer_id = str(peer_val)
-                    raw_name = ""
-
-                peer_name = raw_name if (raw_name and raw_name.strip() and raw_name != "Unknown") else f"Node_{peer_port}"
+            for p_info in active_peers:
+                peer_host = p_info["host"]
+                peer_port = p_info["port"]
+                peer_id = p_info["peer_id"]
+                peer_name = p_info["username"]
                 
                 trust_score = node.reputation.get_trust_score(peer_id)
                 is_blacklisted = node.reputation.is_blacklisted(peer_id)
@@ -674,11 +720,25 @@ with tab_peer:
                     st.write(f"📄 **{fname}**")
                     st.caption(f"Merkle Root: `{expected_root[:16]}...` | Total Chunks: {total_chunks}")
                 
+                    # Deduplicate providers by peer_id so each distinct peer is listed once
+                    unique_prov_dict = {}
+                    for p in providers:
+                        p_host = p[0]
+                        p_port = p[1]
+                        p_id = p[2]
+                        p_name = p[3] if len(p) > 3 else f"Node_{p_port}"
+                        prov_key = p_id if p_id else f"{p_host}:{p_port}"
+                        if prov_key not in unique_prov_dict:
+                            unique_prov_dict[prov_key] = (p_host, p_port, p_id, p_name)
+                        elif unique_prov_dict[prov_key][0] in ("127.0.0.1", "localhost") and p_host not in ("127.0.0.1", "localhost"):
+                            unique_prov_dict[prov_key] = (p_host, p_port, p_id, p_name)
+                    deduped_providers = list(unique_prov_dict.values())
+
                     # Separate into healthy providers and quarantined providers
                     healthy_providers = []
                     quarantined_providers = []
                 
-                    for p in providers:
+                    for p in deduped_providers:
                         p_host, p_port, p_id, p_name = p[0], p[1], p[2], p[3]
                         if node.reputation.is_provider_quarantined(p_id, fname):
                             quarantined_providers.append(p)
