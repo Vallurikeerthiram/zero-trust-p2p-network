@@ -146,12 +146,16 @@ def main():
     dashboard_path = os.path.abspath(os.path.join(os.path.dirname(__file__), 'src', 'app', 'dashboard.py'))
     
     env = os.environ.copy()
+    env["SWARM_HUB_MODE"] = "0"
+    env["LOCAL_HUB_MODE"] = "0"
     env["P2P_PORT"] = str(p2p_port)
     env["NODE_NAME"] = node_name
     env["P2P_USERNAME"] = node_name
     env["P2P_HOST"] = args.host
     if args.advertise_host:
         env["P2P_ADVERTISE_HOST"] = args.advertise_host
+    elif not args.enable_discovery:
+        env["P2P_ADVERTISE_HOST"] = "127.0.0.1"
     env["STORAGE_DIR"] = storage_dir
     env["AUTO_DISCOVERY"] = "1" if args.enable_discovery else "0"
     env["P2P_ENABLE_DISCOVERY"] = "1" if args.enable_discovery else "0"

@@ -1,5 +1,6 @@
 import socket
 import os
+import re
 import json
 import logging
 import threading
@@ -9,6 +10,29 @@ logger = logging.getLogger("SwarmHub")
 
 REGISTRY_FILE = "swarm_registry.json"
 _REGISTRY_LOCK = threading.Lock()
+
+
+def sanitize_node_ident(name: str) -> str:
+    """Return a filesystem-safe identifier derived from a user-supplied node name."""
+    cleaned = re.sub(r'[^A-Za-z0-9_.-]+', '_', (name or "").strip()).strip('._')
+    return cleaned or "Peer"
+
+
+def purge_stale_registry_ports() -> List[int]:
+    """Remove ports from swarm_registry.json that are no longer listening on localhost."""
+    registry = safe_read_registry()
+    active = []
+    for p in registry:
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.settimeout(0.05)
+                if s.connect_ex(("127.0.0.1", p)) == 0:
+                    active.append(p)
+        except Exception:
+            pass
+    if active != registry:
+        safe_write_registry(active)
+    return active
 
 
 def safe_read_registry() -> List[int]:
