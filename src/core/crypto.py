@@ -25,12 +25,13 @@ def _restrict_file_permissions(file_path: str) -> None:
 
     if sys.platform == "win32":
         try:
-            username = os.environ.get("USERNAME") or getpass.getuser()
-            subprocess.run(
-                ["icacls", file_path, "/inheritance:r", "/grant:r", f"{username}:(F)"],
-                capture_output=True,
-                check=False
-            )
+            username = getpass.getuser() or os.environ.get("USERNAME")
+            if username:
+                subprocess.run(
+                    ["icacls", file_path, "/grant:r", f"{username}:(F)"],
+                    capture_output=True,
+                    check=False
+                )
         except Exception as e:
             logger.debug(f"icacls on {file_path} failed: {e}")
 
@@ -234,11 +235,23 @@ class PeerIdentity:
                 self.key_path = default_filename
 
         if os.path.exists(self.key_path):
-            with open(self.key_path, "rb") as key_file:
-                self.private_key = serialization.load_pem_private_key(
-                    key_file.read(),
-                    password=None,
-                )
+            try:
+                with open(self.key_path, "rb") as key_file:
+                    key_data = key_file.read()
+            except PermissionError:
+                if sys.platform == "win32":
+                    subprocess.run(["icacls", self.key_path, "/reset"], capture_output=True, check=False)
+                    username = getpass.getuser() or os.environ.get("USERNAME")
+                    if username:
+                        subprocess.run(["icacls", self.key_path, "/grant:r", f"{username}:(F)"], capture_output=True, check=False)
+                    with open(self.key_path, "rb") as key_file:
+                        key_data = key_file.read()
+                else:
+                    raise
+            self.private_key = serialization.load_pem_private_key(
+                key_data,
+                password=None,
+            )
             _restrict_file_permissions(self.key_path)
         else:
             self.private_key = rsa.generate_private_key(
