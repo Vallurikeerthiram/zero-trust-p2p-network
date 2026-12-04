@@ -1,0 +1,66 @@
+{
+  "9449aa016f9874ed": {
+    "username": "Host_Laptop",
+    "client_ip": "127.0.0.1",
+    "device_type": "Windows PC",
+    "last_seen": 1794588788.9278433,
+    "peer_port": 8020,
+    "peer_id": "e42f3bc7bb262feaeb98307f273bf98f9711da301edc6104fdf260ba60cb0972"
+  },
+  "59328b47811d661c": {
+    "username": "nagababu",
+    "client_ip": "172.29.1.251",
+    "device_type": "Windows PC",
+    "last_seen": 1794589842.9371555,
+    "peer_port": 8021,
+    "peer_id": "6eebbcb4a65c9aa388968f56462fd5cd88d96ff7fffc9cdc2272034e644b67c6"
+  },
+  "a507b7b8f60f8c04": {
+    "username": "Nav",
+    "client_ip": "172.29.22.177",
+    "device_type": "Mac",
+    "last_seen": 1794588983.546605,
+    "peer_port": 8022,
+    "peer_id": "995adfd81e1fc13d7fd5ec3a2ad30224470c483222b4aa51b5bf81780d9173e9"
+  },
+  "70ca31c46f89d280": {
+    "username": "S",
+    "client_ip": "172.29.8.135",
+    "device_type": "Windows PC",
+    "last_seen": 1794590328.868264,
+    "peer_port": 8023,
+    "peer_id": "7705d02e0224dc3e1b7bb6d331f72a724eba114f110a1695276ac78f22a71749"
+  },
+  "99927ac14ca0fe53": {
+    "username": "Host_Laptop",
+    "client_ip": "127.0.0.1",
+    "device_type": "Windows PC",
+    "last_seen": 1796370553.2456226,
+    "peer_port": 8020,
+    "peer_id": "e42f3bc7bb262feaeb98307f273bf98f9711da301edc6104fdf260ba60cb0972"
+  },
+  "ip_172_29_9_255": {
+    "username": "Ajay",
+    "client_ip": "172.29.9.255",
+    "device_type": "iPhone",
+    "last_seen": 1796370746.2396696,
+    "peer_port": 8022,
+    "peer_id": "414c182b61bc9fac07c512d536085b52a0224b3c2b5a1474af6c01804c76a198"
+  },
+  "ip_172_29_8_158": {
+    "username": "Vivek",
+    "client_ip": "172.29.8.158",
+    "device_type": "iPhone",
+    "last_seen": 1796370812.7467287,
+    "peer_port": 8023,
+    "peer_id": "511c9ddead90c70826818d908594e1ebbe0bcf7150cd1408b522015c78c25052"
+  },
+  "ip_172_29_5_231": {
+    "username": "Ajay Laptop",
+    "client_ip": "172.29.5.231",
+    "device_type": "Windows PC",
+    "last_seen": 1796370880.7535157,
+    "peer_port": 8024,
+    "peer_id": "e8a2994675ab0c107356250dccd2d28ffb1facbab2caa08b355b3759f085e580"
+  }
+}

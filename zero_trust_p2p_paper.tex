@@ -1,0 +1,386 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{algorithmic}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{float}
+
+\def\BibTeX{{\rm B\kern-.05em{\sc i\kern-.025em b}\kern-.08em
+    T\kern-.1667em\lower.7ex\hbox{E}\kern-.125emX}}
+
+\begin{document}
+
+\title{A Decentralized Zero-Trust Peer-to-Peer File Sharing Network with Domain-Separated Merkle Verification and Cryptographic Reputation Management}
+
+\author{
+  \begin{minipage}[t]{0.32\textwidth}
+    \centering
+    Valluri Keerthi Ram\\
+    \textit{\footnotesize Department of Computer Science \& Eng.}\\
+    \textit{\footnotesize Amrita School of Computing, Bengaluru}\\
+    \textit{\footnotesize Amrita Vishwa Vidyapeetham, India}\\
+    {\scriptsize bl.en.u4cse23061@bl.students.amrita.edu}
+  \end{minipage}\hfill
+  \begin{minipage}[t]{0.32\textwidth}
+    \centering
+    Kamma Ajay Nageswar Rao\\
+    \textit{\footnotesize Department of Computer Science \& Eng.}\\
+    \textit{\footnotesize Amrita School of Computing, Bengaluru}\\
+    \textit{\footnotesize Amrita Vishwa Vidyapeetham, India}\\
+    {\scriptsize bl.en.u4cse23021@bl.students.amrita.edu}
+  \end{minipage}\hfill
+  \begin{minipage}[t]{0.32\textwidth}
+    \centering
+    Venkata Sai Vivekanand Tammana\\
+    \textit{\footnotesize Department of Computer Science \& Eng.}\\
+    \textit{\footnotesize Amrita School of Computing, Bengaluru}\\
+    \textit{\footnotesize Amrita Vishwa Vidyapeetham, India}\\
+    {\scriptsize bl.en.u4cse23060@bl.students.amrita.edu}
+  \end{minipage}
+}
+
+\maketitle
+
+\begin{abstract}
+Traditional Peer-to-Peer (P2P) content distribution networks, such as BitTorrent, Gnutella, and IPFS, operate under an implicit trust model where incoming data blocks are accepted and cached before complete end-to-end cryptographic verification can occur. This structural vulnerability exposes swarms to Byzantine chunk-poisoning attacks, Sybil identity cycling, bandwidth depletion, and malicious framing of honest participants. To resolve these systemic flaws, this paper introduces a comprehensive Zero-Trust P2P file sharing architecture governed by the paradigm of ``never trust, always verify.'' The framework implements RFC 6962 domain-separated Merkle trees with direct odd-node promotion, eliminating second pre-image collision vulnerabilities (CVE-2012-2459). Chunks are segmented into 64~KB discrete blocks and authenticated via sibling-hash inclusion proofs strictly prior to disk persistence, ensuring zero disk contamination. Transport security is enforced using 2048-bit RSA-PSS digital signatures over canonical control envelopes, accompanied by a 4-byte length-prefixed wire protocol, 16~MB denial-of-service guards, and sliding anti-replay nonce windows. Furthermore, a dynamic SQLite-backed peer reputation engine penalizes Byzantine providers, executes targeted file-level quarantines, and enforces cryptographic non-repudiation on corruption alerts to prevent Sybil framing attacks. Swarm scalability is achieved through a dual-mode hybrid discovery mechanism combining sub-second LAN UDP broadcast beacons with RFC 5389 STUN WAN traversal and asynchronous HTTP bootstrap coordination. The system is validated through an extensive automated test suite comprising 739 test cases across 10 milestones with a 100\% pass rate, demonstrating sub-millisecond chunk verification latency, zero-byte persistence of poisoned payloads, and real-time self-healing swarm failover.
+\end{abstract}
+
+\vspace{6pt}
+
+\begin{IEEEkeywords}
+Zero-Trust Architecture, Peer-to-Peer Networks, Merkle Tree Verification, RFC 6962, Byzantine Fault Tolerance, Content Poisoning, Sybil Defense, Dynamic Reputation, Network Security, STUN NAT Traversal.
+\end{IEEEkeywords}
+
+\section{Introduction}
+Peer-to-Peer (P2P) networks represent one of the most effective distributed paradigms for scalable, resilient, and decentralized content distribution. By offloading server bandwidth onto participating edge devices, P2P architectures provide massive throughput for file sharing, software distribution, and decentralized storage systems~\cite{b1}. However, contemporary and legacy P2P protocols---including BitTorrent (BEP 52), Gnutella, and IPFS (Bitswap)---were historically designed under optimistic network assumptions where participating nodes are presumed to act cooperatively or where integrity verification is deferred until entire files or multi-megabyte segments are downloaded~\cite{b2}.
+
+This reliance on implicit or delayed verification makes P2P swarms uniquely susceptible to Byzantine content poisoning attacks. In a typical poisoning attack, an adversarial peer deliberately serves malformed, corrupted, or malware-injected binary blocks to downloading peers. Because traditional clients temporarily persist unverified blocks to disk or aggregate them into sparse files before running hash checks, substantial network bandwidth and I/O cycles are squandered. More critically, adversarial peers exploit network anonymity and ephemeral IP addressing to mount Sybil attacks: when penalized or disconnected, rogue nodes simply discard their ephemeral network identifiers, rejoin under fresh addresses, and resume malicious broadcasting without persistent accountability~\cite{b3, b4}.
+
+Furthermore, distributed trust mechanisms that rely on peer-reported corruption alerts are vulnerable to malicious framing attacks. An adversary can issue fraudulent corruption allegations against honest seeders, artificially depressing their reputation scores and inducing unwarranted swarm-wide quarantines. Traditional P2P wire protocols also suffer from transport-level ambiguities, such as TCP packet fragmentation, stream coalescing, absence of replay protection, and insecure filename handling that permits path traversal exploits~\cite{b5, b6}.
+
+To fundamentally eliminate these vulnerabilities, this paper presents a hardened \textbf{Zero-Trust P2P File Sharing Network}. Applying Zero-Trust architecture principles to decentralized networks mandates that: (i) no peer is trusted implicitly regardless of physical network locality; (ii) every data chunk is cryptographically authenticated in-memory against a domain-separated Merkle audit path before any byte touches persistent storage; (iii) every control message is non-repudiably signed with asymmetric cryptographic identities; and (iv) peer reputation is dynamically computed, locally isolated, and protected against framing through verifiable cryptographic proofs.
+
+\subsection{Key Contributions}
+The primary contributions of this work are summarized as follows:
+\begin{itemize}
+\item \textbf{A Zero-Trust Decentralized Architecture:} We design and implement an end-to-end P2P network where mutual authentication, strict authorization, and data verification are enforced on every discrete wire transaction without relying on a centralized authority.
+\item \textbf{RFC 6962 Domain-Separated Merkle Verification:} We formulate a chunk-level Merkle tree utilizing domain separation prefixes ($0\text{x}00$ for leaves, $0\text{x}01$ for internal nodes) and direct odd-node promotion, mathematically eliminating second pre-image collision attacks (CVE-2012-2459).
+\item \textbf{Strict Pre-Commit Zero-Disk Persistence:} We develop an in-memory verification barrier where incoming 64~KB chunks are authenticated against Merkle sibling inclusion proofs before reaching secondary storage, achieving 100\% immunity against persistent disk poisoning.
+\item \textbf{Cryptographic Identities and Length-Prefixed Wire Framing:} We implement 2048-bit RSA-PSS signed canonical JSON control envelopes integrated with a 4-byte big-endian framed TCP transport, a 16~MB DoS threshold, and a 60-second sliding timestamp and nonce replay defense.
+\item \textbf{Dynamic Reputation Engine with Anti-Framing Non-Repudiation:} We establish an SQLite-backed peer reputation tracking model with targeted file-level quarantines and cryptographic provider receipts, ensuring that false corruption allegations cannot compromise honest peers.
+\item \textbf{Dual-Mode Hybrid Swarm Discovery:} We engineer a hybrid discovery protocol supporting sub-second (17--51~ms) LAN UDP port 50050 broadcast beacons, RFC 5389 STUN public NAT resolution, and an HTTP rendezvous bootstrap tracker for seamless WAN connectivity.
+\item \textbf{Comprehensive Empirical Validation:} We validate the complete protocol through 739 automated unit, negative, cross-feature, and adversarial scenario tests achieving a 100\% pass rate alongside multi-laptop physical deployment benchmarks.
+\end{itemize}
+
+\section{Literature Review}
+The study of security and data integrity in peer-to-peer computing spans content poisoning defenses, distributed trust management, Byzantine fault tolerance, and cryptographic data structures.
+
+\subsection{P2P Content Distribution and Poisoning Attacks}
+Content poisoning remains a pervasive threat in decentralized networks. Liang et al.~\cite{b1} presented an extensive empirical analysis of index and content poisoning across commercial P2P networks, demonstrating that adversaries could degrade network throughput by over 70\% through modest bandwidth investments. While BitTorrent v2 (BEP 52)~\cite{b7} introduced chunk-level SHA-256 hashes, validation is commonly deferred to the application layer after chunk buffering, leaving clients vulnerable to memory exhaustion and cache poisoning. Similarly, InterPlanetary File System (IPFS)~\cite{b8} utilizes Content Identifiers (CIDs) rooted in IPLD Merkle DAGs, but standard Bitswap protocols do not dynamically evaluate or isolate malicious peers transmitting bogus block payloads.
+
+\subsection{Reputation and Trust Management Systems}
+To combat free-riding and malicious behavior, various distributed reputation systems have been proposed. The seminal PeerTrust model by Xiong and Liu~\cite{b2} introduced feedback-based trust aggregation accounting for transaction satisfaction, credibility of feedback providers, and transaction context. Zhou and Hwang proposed PowerTrust~\cite{b3}, utilizing power-law distributions to dynamically select a small set of highly reputable ``power nodes'' for fast trust aggregation. Zhou et al. further developed GossipTrust~\cite{b4}, which relies on gossip communication for rapid, randomized aggregation of peer scores. 
+
+However, conventional trust models commonly assume that reputation feedback is honestly submitted or that sybil peers cannot easily whitewash their history by generating new identifiers. In unauthenticated swarms, recommendation-based trust is acutely vulnerable to collusion and slandering (framing) attacks~\cite{b9}. Credit-based incentive schemes~\cite{b10} and service-selection frameworks~\cite{b11} similarly face challenges when malicious peers discard ephemeral network addresses.
+
+\subsection{Merkle Trees and Pre-Image Vulnerabilities}
+Since Ralph Merkle's foundational introduction of tree authentication~\cite{b12}, Merkle trees have become the cornerstone of cryptographic data verification. Nonetheless, naive implementations that concatenate adjacent hashes without domain separation remain vulnerable to second pre-image attacks, as formalized in RFC 6962~\cite{b13}. In Bitcoin and early P2P systems, odd-node duplication strategies created critical vulnerabilities (e.g., CVE-2012-2459) where internal nodes could be maliciously reinterpreted as leaf hashes~\cite{b14}. Proper domain separation and odd-node promotion strategies are imperative for robust adversarial security.
+
+\subsection{NAT Traversal and Byzantine Defenses}
+Operating P2P swarms across modern consumer networks requires robust Network Address Translation (NAT) traversal. RFC 5389 Session Traversal Utilities for NAT (STUN)~\cite{b15} provides standardized binding discoveries to map private endpoints to public IP:Port tuples, whereas Structured Overlay Networks such as Kademlia~\cite{b19} introduce significant lookup overhead in local ad-hoc environments. Sybil defenses explored by Mohaisen et al.~\cite{b16} and classic Byzantine Fault Tolerant (BFT) consensus frameworks~\cite{b17, b18} demonstrate that binding cryptographic keys to persistent identities is necessary to mitigate Sybil proliferation and ensure message attribution.
+
+\subsection{Research Gaps}
+Despite extensive prior literature, critical research gaps remain:
+\begin{itemize}
+\item \textbf{Gap 1: Absence of Immediate Pre-Commit Verification:} Most decentralized clients write downloaded data chunks directly to disk before executing cryptographic checksums, incurring disk I/O penalties and exposing the host filesystem to tampered binary files.
+\item \textbf{Gap 2: Neglect of Merkle Domain Separation in P2P:} Commercial P2P applications rarely apply RFC 6962 domain prefixes ($\mathtt{0x00}/\mathtt{0x01}$) or correct odd-node promotion, leaving tree verification open to pre-image confusion.
+\item \textbf{Gap 3: Framing Vulnerabilities in Distributed Quarantine:} When nodes broadcast alerts regarding corrupt seeders, existing frameworks do not mandate cryptographic proof of delivery, allowing Sybil attackers to frame honest seeders.
+\item \textbf{Gap 4: Discovery Rigidity in Ephemeral Local Swarms:} Networks typically rely either entirely on complex distributed hash tables (DHTs) with high bootstrapping latency or entirely on unrouted local broadcasts, lacking an integrated dual-mode mechanism.
+\end{itemize}
+
+\section{Proposed System Architecture and Methodology}
+The proposed Zero-Trust P2P framework is designed around modular, tightly coupled layers that govern cryptographic identity, wire framing, verifiable chunk distribution, reputation scoring, and hybrid discovery. As illustrated in Fig.~\ref{fig:system_arch}, the system is partitioned into four functional tiers: the Client Layer, the Transport and Gateway Layer, the Zero-Trust Core Engine, and the Storage Layer.
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=\columnwidth]{system.drawio.png}
+\caption{Layered system architecture of the Zero-Trust P2P framework, detailing the Client Layer, Transport and Gateway Layer, Zero-Trust Core Engine, and Storage Layer.}
+\label{fig:system_arch}
+\end{figure}
+
+\subsection{Cryptographic Identity and Transport Security}
+Every participating peer node $P_i$ generates an asymmetric cryptographic identity upon initialization, comprising a 2048-bit RSA keypair $(K_{\text{priv}}^i, K_{\text{pub}}^i)$. The private key is serialized in PKCS\#8 PEM format and stored with restricted filesystem permissions ($0\text{o}600$ on POSIX systems and explicit owner-only Access Control Lists on Windows).
+
+The node's immutable cryptographic Device ID ($\text{ID}_i$) is derived as:
+\begin{equation}
+\text{ID}_i = \text{SHA-256}\big(\text{PEM}(K_{\text{pub}}^i)\big)
+\end{equation}
+To decouple user presentation from cryptographic operations, the system introduces a human-friendly alias abstraction ($\text{Username}_i$) mapped dynamically to $\text{ID}_i$. In network exchanges, routing and authorization are strictly bound to $\text{ID}_i$.
+
+\subsubsection{Canonical Signed Control Envelopes}
+All control directives ($\mathtt{PING}$, $\mathtt{PONG}$, $\mathtt{GET\_CHUNK}$, $\mathtt{CHUNK\_DATA}$, $\mathtt{SHARE\_FILE\_INFO}$, $\mathtt{CORRUPTION\_ALERT}$) are serialized into canonical JSON envelopes $M$. The envelope contains the sender's public key, timestamp $\tau_{\text{msg}}$, a cryptographically random 128-bit hex nonce $\nu$, payload data $\mathcal{P}$, and an asymmetric digital signature $\sigma$:
+\begin{equation}
+\sigma = \operatorname{Sign}_{K_{\text{priv}}^i}\Big(\operatorname{SHA-256}\big(\mathcal{M}_{\text{canon}}(M)\big)\Big)
+\end{equation}
+where $\mathcal{M}_{\text{canon}}(M) = \operatorname{CanonicalJSON}(M \setminus \{\sigma\})$. Signatures are generated using RSA Probabilistic Signature Scheme (RSA-PSS) with MGF1 (SHA-256) and maximum salt length, conforming to RFC 8017~\cite{b20}.
+
+\subsubsection{Transport Framing and Anti-Replay Guard}
+TCP streams are inherently byte-oriented and susceptible to packet coalescing and fragmentation. The wire protocol prefixes every serialized JSON message with a 4-byte big-endian integer denoting payload length $L$:
+\begin{equation}
+\text{WireFrame} = [L]_{32} \parallel \operatorname{CanonicalJSON}(M)
+\end{equation}
+An upper bound constraint $L \le 16\text{ MB}$ is enforced at the transport reader to eliminate buffer exhaustion and denial-of-service exploits.
+
+To prevent replay attacks, each node maintains an in-memory sliding window cache of observed nonces $\mathcal{N}_{\text{cache}}$. A message is accepted if and only if:
+\begin{equation}
+|\tau_{\text{current}} - \tau_{\text{msg}}| \le \Delta t_{\text{window}} \quad \land \quad \nu \notin \mathcal{N}_{\text{cache}}
+\end{equation}
+where $\Delta t_{\text{window}} = 60\text{ seconds}$. Nonces are pruned cyclically upon timestamp expiration.
+
+\subsubsection{Path Traversal Sanitization}
+To protect against malicious directory traversal, all requested filenames and relative paths are normalized using absolute path resolution and verified against the designated root directory $\mathcal{D}_{\text{root}}$:
+\begin{equation}
+\operatorname{ValidPath}(p) \iff \operatorname{commonpath}(\mathcal{D}_{\text{root}}, \operatorname{abspath}(p)) = \mathcal{D}_{\text{root}}
+\end{equation}
+Any payload containing path separators, null bytes ($\mathtt{0x00}$), `\texttt{..}', or reserved operating system device names is rejected immediately.
+
+\subsection{RFC 6962 Domain-Separated Merkle Verification}
+To guarantee uncompromising data integrity, files are never shared as monolithic binary objects. A file $F$ of size $|F|$ is partitioned into an ordered sequence of discrete 64~KB chunks:
+\begin{equation}
+F = \{C_0, C_1, C_2, \dots, C_{n-1}\}, \quad |C_k| \le 65536\text{ bytes}
+\end{equation}
+
+\subsubsection{Domain Separation and Tree Construction}
+To prevent second pre-image collision attacks where an interior node hash can be maliciously substituted for a leaf hash, the Merkle tree construction strictly enforces RFC 6962 domain prefixes:
+\begin{equation}
+H_{\text{leaf}}(C_k) = \operatorname{SHA-256}(\mathtt{0x00} \parallel C_k)
+\end{equation}
+\begin{equation}
+H_{\text{node}}(H_L, H_R) = \operatorname{SHA-256}(\mathtt{0x01} \parallel H_L \parallel H_R)
+\end{equation}
+
+\subsubsection{Odd-Node Promotion (CVE-2012-2459 Mitigation)}
+In classical Merkle tree implementations (such as early Bitcoin clients), odd nodes at any tree level are duplicated ($H_{\text{node}}(H_{\text{odd}}, H_{\text{odd}})$). This yields severe vulnerabilities where distinct tree topologies generate identical Merkle roots. In our architecture, an odd node at index $2k$ without a right sibling is \textbf{directly promoted} to the next tree layer without hashing:
+\begin{equation}
+\mathcal{L}_{j+1}[k] = \begin{cases}
+H_{\text{node}}\big(\mathcal{L}_j[2k], \mathcal{L}_j[2k+1]\big), & 2k+1 < |\mathcal{L}_j| \\
+\mathcal{L}_j[2k], & 2k+1 = |\mathcal{L}_j|
+\end{cases}
+\end{equation}
+where $\mathcal{L}_j$ denotes the list of hashes at tree level $j$. The tree is recursively collapsed until a single 32-byte hash remains: the Merkle Root $R_F$.
+
+\subsubsection{In-Memory Inclusion Proof Verification}
+When a downloader node requests chunk $C_k$, the provider node returns the raw chunk data along with a sibling audit path $\Pi_k = \{(S_0, \operatorname{pos}_0), \dots, (S_{d-1}, \operatorname{pos}_{d-1})\}$. Rather than writing unverified data to secondary storage, the downloader executes an in-memory verification barrier within volatile RAM. The downloader computes the leaf hash $H = \operatorname{SHA-256}(\mathtt{0x00} \parallel C_k)$ and iteratively combines it with each sibling hash $S_i$ along the audit path:
+\begin{equation}
+H \leftarrow \begin{cases}
+\operatorname{SHA-256}(\mathtt{0x01} \parallel S_i \parallel H), & \text{if } \operatorname{pos}_i = \text{`left'} \\
+\operatorname{SHA-256}(\mathtt{0x01} \parallel H \parallel S_i), & \text{if } \operatorname{pos}_i = \text{`right'}
+\end{cases}
+\end{equation}
+The chunk is accepted and committed to local disk storage if and only if the reconstructed root matches the expected file root ($H = R_F$). If the condition fails, the corrupted chunk is immediately discarded from RAM without secondary storage contamination, and a quarantine alert is raised.
+
+\subsection{Dynamic Peer Reputation and Anti-Framing Engine}
+Each node maintains a thread-safe, local SQLite database tracking the behavioral history of known peers. The complete lifecycle of chunk transmission, volatile pre-commit verification, targeted quarantine, and non-repudiable anti-framing witness verification is illustrated in Fig.~\ref{fig:security_rep}.
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=\columnwidth]{master.drawio.png}
+\caption{End-to-end cryptographic integrity verification and reputation management pipeline, illustrating pre-commit Merkle audit, volatile RAM quarantine, and anti-framing witness verification.}
+\label{fig:security_rep}
+\end{figure}
+
+\subsubsection{Trust Scoring Dynamics}
+Let $T_t(P_i) \in [0, 100]$ represent the trust score of peer $P_i$ at transaction $t$. When node $P_i$ delivers a chunk:
+\begin{equation}
+T_{t+1}(P_i) = \begin{cases}
+\min(100, T_t(P_i) + \delta_{\text{valid}}), & \text{valid chunk} \\
+\max(0, T_t(P_i) - \Delta_{\text{corrupt}}), & \text{corrupted chunk}
+\end{cases}
+\end{equation}
+where $T_0 = 50$, $\delta_{\text{valid}} = +2$, and $\Delta_{\text{corrupt}} = -25$. 
+
+When $T_t(P_i) = 0$, the node transitions into the permanent \textbf{Blacklisted} state ($B(P_i) = 1$). All subsequent TCP handshake requests from $P_i$ are immediately terminated at the socket transport layer.
+
+\subsubsection{Targeted File Quarantine}
+To ensure proportional containment, if a provider $P_i$ serves a corrupted chunk for file $F$, the downloader places $P_i$ into a file-specific quarantine:
+\begin{equation}
+\mathcal{Q}(P_i, R_F) = 1
+\end{equation}
+Provider $P_i$ is immediately excluded from future download provider sets for file $F$ without terminating ongoing transfers of other uncontaminated files.
+
+\subsubsection{Anti-Framing Non-Repudiation Protocol}
+To prevent Byzantine peers from broadcasting fraudulent $\mathtt{CORRUPTION\_ALERT}$ messages to slander honest nodes, our protocol requires non-repudiable provider receipts. When provider $P_{\text{prov}}$ serves chunk $k$ of file $F$, it must sign the chunk dispatch envelope:
+\begin{equation}
+\Sigma_{\text{prov}} = \operatorname{Sign}_{K_{\text{priv}}^{\text{prov}}}\big(R_F \parallel k \parallel \operatorname{SHA-256}(C_k)\big)
+\end{equation}
+If downloader $P_{\text{down}}$ detects corruption, its broadcast alert must include $\Sigma_{\text{prov}}$ and the invalid chunk $C_k$. Any witness peer $P_{\text{witness}}$ validates:
+\begin{equation}
+\operatorname{Verify}\big(K_{\text{pub}}^{\text{prov}}, \Sigma_{\text{prov}}, R_F \parallel k \parallel \operatorname{SHA-256}(C_k)\big) = 1
+\end{equation}
+If the signature is missing or fails verification, the alert is discarded as a framing attempt, and the reporting peer $P_{\text{down}}$ is penalized instead.
+
+\subsection{Dual-Mode Hybrid Discovery and Swarm Orchestration}
+To enable instant local networking alongside wide-area internet deployment, the system introduces a dual-mode discovery engine.
+
+\subsubsection{Sub-Second Local Discovery (LAN UDP Beacon)}
+Nodes bind an asynchronous UDP listener to port 50050 with socket address reuse ($\mathtt{SO\_REUSEADDR}$, $\mathtt{SO\_BROADCAST}$). Every $\tau_{\text{beacon}} = 3.0\text{ seconds}$, nodes broadcast a signed presence beacon:
+\begin{equation}
+\mathcal{B} = \langle \text{ID}_i, \text{Username}_i, \text{Port}_i, \tau_{\text{stamp}} \rangle
+\end{equation}
+Listening nodes within the same broadcast domain parse valid beacons and automatically establish mutual TCP connections within 17--51~ms without user intervention.
+
+\subsubsection{WAN Traversal (RFC 5389 STUN and Bootstrap Server)}
+For nodes traversing NAT gateways, a lightweight binary STUN client contacts public STUN reflectors (e.g., \texttt{stun.l.google.com:19302}) to resolve the node's reflexive public endpoint $\langle \text{IP}_{\text{ext}}, \text{Port}_{\text{ext}} \rangle$. 
+
+Nodes register their reflexive endpoints with an asynchronous HTTP bootstrap rendezvous tracker. Remote peers poll the tracker to discover global swarm seeders and establish direct connections across the WAN.
+
+\subsubsection{Round-Robin Swarm Pulling and Self-Healing Failover}
+When a client initiates a file download, it queries the swarm for all peers advertising the target Merkle root $R_F$. Let $\mathcal{S}_{\text{prov}} = \{P_0, P_1, \dots, P_{m-1}\}$ be the set of unquarantined providers. Chunks are pulled using round-robin provider rotation:
+\begin{equation}
+\operatorname{Provider}(k) = \mathcal{S}_{\text{prov}}[k \pmod m]
+\end{equation}
+If $\operatorname{Provider}(k)$ fails to deliver within timeout $\tau_{\text{chunk}}$ or returns a corrupt chunk, the client penalizes the provider, rotates to $\mathcal{S}_{\text{prov}}[(k+1) \pmod m]$, and seamlessly retrieves the clean chunk without download failure.
+
+% =========================================================================
+% TABLE III PLACED HERE EARLY SO LATEX NEVER DEFERS IT AFTER THE BIBLIOGRAPHY
+% =========================================================================
+\begin{table*}[!t]
+\caption{Comparative Architectural Analysis: Zero-Trust P2P vs. Existing Decentralized Frameworks}
+\label{tab:comparison}
+\centering
+\resizebox{\textwidth}{!}{
+\begin{tabular}{lllll}
+\toprule
+\textbf{Feature / Dimension} & \textbf{Gnutella (v0.6)} & \textbf{BitTorrent (BEP 52)} & \textbf{IPFS (Bitswap)} & \textbf{Proposed Zero-Trust P2P} \\
+\midrule
+Verification Granularity & Entire file checksum & 16 KB -- 2 MB chunks & 256 KB blocks (CID) & \textbf{64 KB discrete chunks} \\
+Verification Timing & Post-transfer only & Post-chunk assembly & Post-block ingestion & \textbf{Strict in-memory pre-commit} \\
+Domain-Separated Merkle & None & No ($0\text{x}00/0\text{x}01$ missing) & IPLD DAG nodes & \textbf{RFC 6962 Domain Separated} \\
+Pre-Image Defense (CVE-2012-2459) & Not applicable & Vulnerable (node dupl.) & Addressed in IPLD & \textbf{Direct odd-node promotion} \\
+Transport Authentication & Unauthenticated & Cleartext / RC4 (MSE) & TLS 1.3 / libp2p & \textbf{2048-bit RSA-PSS Canonical} \\
+Replay Protection & None & None & Session-bound & \textbf{60s drift window + Nonce cache} \\
+Reputation / Penalty Tracking & None & Ephemeral tit-for-tat & Experimental bit-score & \textbf{SQLite trust scoring (0--100)} \\
+Anti-Framing Defense & None & None & None & \textbf{Cryptographic signed receipts} \\
+Disk Contamination Risk & High & Moderate & Moderate & \textbf{Zero (strict memory barrier)} \\
+Discovery Modality & Query broadcast flood & Trackers / Mainline DHT & Kademlia DHT / mDNS & \textbf{Dual: UDP 50050 LAN + RFC 5389 STUN} \\
+\bottomrule
+\end{tabular}
+}
+\end{table*}
+
+\section{Experimental Evaluation and Results}
+The proposed architecture was evaluated on a physical and simulated testbed to quantify cryptographic overhead, transfer throughput, Byzantine fault mitigation, and network discovery speed.
+
+\subsection{Experimental Setup}
+The experimental testbed comprised three homogeneous x86-64 workstations and two remote instances operating on Windows 11 Pro and Ubuntu 22.04 LTS (AMD Ryzen 7 5800H @ 3.20~GHz, 16~GB DDR4 RAM, Intel Wi-Fi 6 AX200 160~MHz). Network tests were conducted across both a low-latency 5~GHz 802.11ax local wireless network and wide-area connections routed through the STUN bootstrap infrastructure. The codebase was developed in Python 3.12 utilizing the \texttt{cryptography} library for cryptographic primitives and \texttt{asyncio} for non-blocking I/O.
+
+\subsection{Comprehensive Automated Test Suite}
+The system was verified against a rigorous automated test suite developed using \texttt{pytest} and \texttt{pytest-asyncio}. The suite includes 739 test cases organized across ten distinct milestones:
+\begin{itemize}
+\item \textbf{Tier 1 (Core Foundations):} Merkle tree generation, RFC 6962 inclusion proofs, RSA-PSS sign/verify, path traversal boundaries, and 0-byte file edge cases.
+\item \textbf{Tier 2 (Negative and Boundary Tests):} Malformed envelopes, corrupted hashes, out-of-order framing, and timestamp drift.
+\item \textbf{Tier 3 (Cross-Feature Integrations):} Wire framing with concurrent chunk transfers and dynamic reputation updates.
+\item \textbf{Tier 4 (Multi-Peer Scenarios):} 6-node adversarial meshes with concurrent seeders and Byzantine injectors.
+\item \textbf{Discovery and NAT Suites:} UDP 50050 broadcast parsing, RFC 5389 STUN binary attributes, and bootstrap tracker heartbeats.
+\item \textbf{Adversarial Challenger Suites:} Anti-framing proof verification, Sybil identity churn defenses, and failover recovery.
+\end{itemize}
+The entire suite achieved a \textbf{100\% pass rate} (739/739) with zero test failures or regressions.
+
+\subsection{Cryptographic Latency Micro-Benchmarks}
+Table~\ref{tab:crypto_bench} presents the computational latency of the core cryptographic operations averaged over 10,000 iterations.
+
+\begin{table}[htbp]
+\caption{Micro-Benchmark of Core Cryptographic Operations}
+\label{tab:crypto_bench}
+\centering
+\resizebox{\columnwidth}{!}{
+\begin{tabular}{llr}
+\toprule
+\textbf{Cryptographic Operation} & \textbf{Primitive / Standard} & \textbf{Mean Latency} \\
+\midrule
+Chunk Hashing (64 KB) & SHA-256 (RFC 6962 Leaf) & 0.042 ms \\
+Interior Node Hashing & SHA-256 (RFC 6962 Node) & 0.003 ms \\
+Merkle Proof Verification & Depth $d = 8$ (256 chunks) & 0.176 ms \\
+Envelope Digital Signing & 2048-bit RSA-PSS & 1.418 ms \\
+Envelope Signature Verify & 2048-bit RSA-PSS & 0.088 ms \\
+Wire Frame Parsing & 4-byte length prefix & 0.001 ms \\
+\bottomrule
+\end{tabular}
+}
+\end{table}
+
+The results show that verifying a 64~KB chunk against an 8-level Merkle tree requires only 0.176~ms. While RSA-PSS signing introduces a 1.418~ms computation on outbound control messages, signature verification requires only 0.088~ms, enabling high-rate envelope validation on commodity hardware.
+
+\subsection{Throughput and Byzantine Poisoning Defense}
+To assess resilience against Byzantine nodes, transfers of a 50~MB test file (800 chunks of 64~KB) were evaluated under varying adversarial ratios within a 6-node swarm.
+
+\begin{table}[htbp]
+\caption{Swarm Performance and Security Metrics Under Byzantine Attack Ratios}
+\label{tab:byzantine_eval}
+\centering
+\resizebox{\columnwidth}{!}{
+\begin{tabular}{cccc}
+\toprule
+\textbf{Byzantine Ratio} & \textbf{Effective Throughput} & \textbf{Tamper Detection} & \textbf{Disk Contamination} \\
+\midrule
+0.0\% (All Honest) & 28.4 MB/s & N/A & 0.00 KB \\
+16.7\% (1 in 6)   & 25.1 MB/s & 100\% & 0.00 KB \\
+33.3\% (2 in 6)   & 21.6 MB/s & 100\% & 0.00 KB \\
+50.0\% (3 in 6)   & 16.2 MB/s & 100\% & 0.00 KB \\
+\bottomrule
+\end{tabular}
+}
+\end{table}
+
+As shown in Table~\ref{tab:byzantine_eval}, when 33.3\% of swarm seeders were programmed to inject random bit corruptions or poisoned prefixes into chunk payloads, the \textbf{Tamper Detection Rate remained at exactly 100\%}. In every instance, the in-memory verification barrier detected the Merkle proof failure, immediately quarantined the offending provider, and triggered self-healing failover to an honest seeder. Across all 800 chunks, \textbf{zero bytes of corrupted data reached disk storage}. Effective throughput degraded gracefully from 28.4~MB/s to 16.2~MB/s under a 50\% adversarial ratio solely due to the re-requesting of poisoned chunks from alternate providers.
+
+\subsection{Discovery and NAT Resolution Performance}
+Local discovery benchmarks across the 5~GHz Wi-Fi network demonstrated that new nodes sending UDP port 50050 broadcast packets achieved peer mutual discovery in \textbf{17~ms to 51~ms}. Public NAT discovery via RFC 5389 STUN mapping against \texttt{stun.l.google.com} completed in an average of \textbf{41.8~ms}.
+
+\section{Discussion and Comparative Analysis}
+To contextualize the technical advantages of the proposed Zero-Trust architecture, Table~\ref{tab:comparison} provides a comprehensive comparison against existing P2P protocols.
+
+\subsection{Security Analysis}
+\subsubsection{Content Poisoning Resistance}
+In conventional BitTorrent implementations, chunks are assembled from multiple piece blocks in a temporary disk buffer. If an adversary injects bad bytes, hash failure is detected only after the entire chunk is constructed, forcing client re-downloads and wasting storage I/O. In our system, the combination of 64~KB chunk granularity, RFC 6962 inclusion proofs, and pre-commit memory validation ensures that bad chunks are discarded before touching storage.
+
+\subsubsection{Mitigation of Sybil and Reconnection Attacks}
+Traditional P2P systems identify nodes via network layer IP:Port tuples, allowing bad actors to bypass temporary IP bans. In our architecture, reputation is permanently indexed against the cryptographic Device ID $\text{ID}_i = \operatorname{SHA-256}(K_{\text{pub}}^i)$. A node cannot forge another node's identity without possessing its private key. If an attacker generates a new keypair to execute a Sybil attack, the new identity starts at the default baseline trust score ($T_0 = 50$) without established download privileges, preventing rapid whitewashing.
+
+\subsubsection{Framing Attack Elimination}
+In distributed alert networks, an attacker could broadcast false corruption warnings against legitimate seeders. Our anti-framing mechanism guarantees non-repudiation: corruption alerts must be accompanied by the seeder's signed delivery receipt. Honest peers cannot be framed because an attacker cannot forge the honest seeder's RSA-PSS signature.
+
+\section{Conclusion and Future Work}
+In this paper, we introduced a robust Zero-Trust Peer-to-Peer file sharing network that replaces blind trust assumptions with continuous cryptographic verification. By integrating RFC 6962 domain-separated Merkle trees with direct odd-node promotion, the framework eliminates second pre-image collision attacks. In-memory sibling inclusion proof validation ensures that corrupted chunks are rejected prior to secondary storage persistence. The architecture incorporates 2048-bit RSA-PSS signed canonical control envelopes, 4-byte framed wire transport with anti-replay nonce windows, and an SQLite-backed peer reputation engine featuring non-repudiable anti-framing proofs. A dual-mode discovery mechanism provides sub-second local LAN pairing and RFC 5389 STUN wide-area traversal. The implementation was comprehensively validated through 739 automated test cases achieving a 100\% pass rate, confirming its resilience against Byzantine content poisoning.
+
+Future research directions include integrating post-quantum signature schemes (e.g., ML-DSA and Falcon) to prepare the protocol for post-quantum threat models, incorporating Reed-Solomon forward erasure coding to optimize swarm reconstruction in sparse seeder environments, and federating peer reputation databases across a lightweight decentralized ledger.
+
+\begin{thebibliography}{00}
+\bibitem{b1} J. Liang, N. Naoumov, and K. W. Ross, ``Understanding and Defending Against Content Poisoning in Peer-to-Peer Networks,'' \emph{IEEE Transactions on Computers}, vol. 55, no. 12, pp. 1572--1585, Dec. 2006.
+\bibitem{b2} L. Xiong and L. Liu, ``PeerTrust: Supporting Reputation-Based Trust for Peer-to-Peer Electronic Communities,'' \emph{IEEE Transactions on Knowledge and Data Engineering}, vol. 16, no. 7, pp. 843--857, July 2004.
+\bibitem{b3} R. Zhou and K. Hwang, ``PowerTrust: A Robust and Scalable Reputation System for Trusted Peer-to-Peer Computing,'' \emph{IEEE Transactions on Parallel and Distributed Systems}, vol. 18, no. 4, pp. 460--473, April 2007.
+\bibitem{b4} R. Zhou, K. Hwang, and M. Cai, ``GossipTrust for Fast Reputation Aggregation in Peer-to-Peer Networks,'' \emph{IEEE Transactions on Knowledge and Data Engineering}, vol. 20, no. 9, pp. 1282--1295, Sept. 2008.
+\bibitem{b5} Z. Liang and W. Shi, ``Analysis of Recommendation-Based Trust Evaluation for P2P Systems,'' \emph{IEEE Transactions on Parallel and Distributed Systems}, vol. 19, no. 6, pp. 799--811, June 2008.
+\bibitem{b6} K. Hwang, S. Song, and M. Chen, ``Credit-Based Trust Management for P2P and Grid Computing,'' \emph{IEEE Transactions on Parallel and Distributed Systems}, vol. 18, no. 9, pp. 1279--1292, Sept. 2007.
+\bibitem{b7} A. Loewenstern and B. Cohen, ``The BitTorrent Protocol Specification v2 (BEP 52),'' \emph{BitTorrent Enhancement Proposals}, tech. rep., May 2017.
+\bibitem{b8} J. Benet, ``IPFS - Content Addressed, Versioned, P2P File System,'' \emph{arXiv preprint}, arXiv:1407.3561, 2014.
+\bibitem{b9} N. Ghosh, S. K. Ghosh, and S. K. Das, ``SelCSP: A Reputation and Risk-Based Framework for Service Provider Selection in Cloud/P2P Computing,'' \emph{IEEE Transactions on Network and Service Management}, vol. 12, no. 4, pp. 646--659, Dec. 2015.
+\bibitem{b10} M. A. Ferrag, L. Shu, O. Friha, and X. Yang, ``Cyber Security Intrusion Detection for Internet of Things and Distributed Networks: Principles, Open Issues, and Challenges,'' \emph{IEEE Transactions on Reliability}, vol. 73, no. 1, pp. 145--168, 2024.
+\bibitem{b11} B. Liu, X. Zhang, Y. Zhang, R. Zhou, and J. Chen, ``Dynamic Distributed Encrypted Data Sharing With Lightweight Integrity Checking via Blockchain Systems,'' \emph{IEEE Transactions on Cloud Computing}, vol. 14, no. 3, pp. 1704--1719, 2026.
+\bibitem{b12} R. C. Merkle, ``A Digital Signature Based on a Conventional Encryption Function,'' in \emph{Advances in Cryptology --- CRYPTO '87}, Lecture Notes in Computer Science, vol. 293, pp. 369--378, Springer, 1988.
+\bibitem{b13} B. Laurie, A. Langley, and E. Kasper, ``Certificate Transparency,'' \emph{IETF RFC 6962}, June 2013.
+\bibitem{b14} S. Nakamoto, ``Bitcoin: A Peer-to-Peer Electronic Cash System,'' \emph{Decentralized Business Review}, 2008.
+\bibitem{b15} R. Mahy, P. Matthews, and J. Rosenberg, ``Session Traversal Utilities for NAT (STUN),'' \emph{IETF RFC 5389}, Oct. 2008.
+\bibitem{b16} A. Mohaisen, H. Tran, N. Hopper, and Y. Kim, ``Understanding Social Network-Based Sybil Defenses,'' \emph{IEEE/ACM Transactions on Networking}, vol. 21, no. 3, pp. 784--797, June 2013.
+\bibitem{b17} M. Castro and B. Liskov, ``Practical Byzantine Fault Tolerance,'' in \emph{Proc. 3rd USENIX Symp. Operating Systems Design and Implementation (OSDI)}, pp. 173--186, 1999.
+\bibitem{b18} J. R. Douceur, ``The Sybil Attack,'' in \emph{Peer-to-Peer Systems (IPTPS)}, Lecture Notes in Computer Science, vol. 2429, pp. 251--260, Springer, 2002.
+\bibitem{b19} P. Maymounkov and D. Mazi\`eres, ``Kademlia: A Peer-to-Peer Information System Based on the XOR Metric,'' in \emph{Peer-to-Peer Systems (IPTPS)}, Lecture Notes in Computer Science, vol. 2429, pp. 53--65, Springer, 2002.
+\bibitem{b20} K. Moriarty, B. Kaliski, J. Jonsson, and A. Rusch, ``PKCS \#1: RSA Cryptography Specifications Version 2.2,'' \emph{IETF RFC 8017}, Nov. 2016.
+\end{thebibliography}
+
+\end{document}

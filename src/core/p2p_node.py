@@ -688,6 +688,41 @@ class P2PNode:
         finally:
             self.stop()
 
+    def _shutdown_components(self):
+        """Close discovery daemons, background sync task, and listening server."""
+        # 1. Stop LAN Beacon daemon and close UDP sockets
+        if hasattr(self, 'lan_beacon') and self.lan_beacon is not None:
+            try:
+                self.lan_beacon.stop()
+            except Exception as e:
+                logger.warning(f"Error stopping LanBeacon: {e}")
+            self.lan_beacon = None
+
+        # 2. Stop Tracker Client daemon, unregister, and cancel polling
+        if hasattr(self, 'tracker_client') and self.tracker_client is not None:
+            try:
+                self.tracker_client.stop()
+            except Exception as e:
+                logger.warning(f"Error stopping TrackerClient: {e}")
+            self.tracker_client = None
+
+        # 3. Cancel background auto_sync_loop task
+        if hasattr(self, '_auto_sync_task') and self._auto_sync_task is not None:
+            try:
+                if not self._auto_sync_task.done():
+                    self._auto_sync_task.cancel()
+            except Exception as e:
+                logger.warning(f"Error cancelling auto_sync_task: {e}")
+            self._auto_sync_task = None
+
+        # 4. Close TCP server listening socket
+        if hasattr(self, '_server') and self._server is not None:
+            try:
+                self._server.close()
+            except Exception as e:
+                logger.warning(f"Error closing TCP server: {e}")
+            self._server = None
+
     def stop(self):
         """
         Gracefully shut down all node components and discovery daemons.
@@ -697,38 +732,22 @@ class P2PNode:
             return
         self._stopping = True
         try:
-            # 1. Stop LAN Beacon daemon and close UDP sockets
-            if hasattr(self, 'lan_beacon') and self.lan_beacon is not None:
+            loop = getattr(self, 'loop', None)
+            in_node_loop = False
+            if loop is not None and loop.is_running():
                 try:
-                    self.lan_beacon.stop()
-                except Exception as e:
-                    logger.warning(f"Error stopping LanBeacon: {e}")
-                self.lan_beacon = None
+                    in_node_loop = asyncio.get_running_loop() is loop
+                except RuntimeError:
+                    in_node_loop = False
 
-            # 2. Stop Tracker Client daemon, unregister, and cancel polling
-            if hasattr(self, 'tracker_client') and self.tracker_client is not None:
+            if loop is not None and loop.is_running() and not in_node_loop:
                 try:
-                    self.tracker_client.stop()
-                except Exception as e:
-                    logger.warning(f"Error stopping TrackerClient: {e}")
-                self.tracker_client = None
+                    loop.call_soon_threadsafe(self._shutdown_components)
+                    return
+                except Exception:
+                    pass
 
-            # 3. Cancel background auto_sync_loop task
-            if hasattr(self, '_auto_sync_task') and self._auto_sync_task is not None:
-                try:
-                    if not self._auto_sync_task.done():
-                        self._auto_sync_task.cancel()
-                except Exception as e:
-                    logger.warning(f"Error cancelling auto_sync_task: {e}")
-                self._auto_sync_task = None
-
-            # 4. Close TCP server listening socket
-            if hasattr(self, '_server') and self._server is not None:
-                try:
-                    self._server.close()
-                except Exception as e:
-                    logger.warning(f"Error closing TCP server: {e}")
-                self._server = None
+            self._shutdown_components()
         finally:
             self._stopping = False
 
@@ -1005,15 +1024,17 @@ class P2PNode:
                     logger.warning(f"Response envelope verification failed from {host}:{port}: {reason}")
                     return None
                 if isinstance(unwrapped, dict):
-                    # Attach signed envelope receipt for non-repudiation proof (F17)
-                    unwrapped['_envelope'] = {
+                    # Copy unwrapped payload before attaching _envelope receipt to avoid circular references during JSON serialization
+                    result = dict(unwrapped)
+                    result['_envelope'] = {
                         'sender_id': response.get('sender_id'),
                         'public_key': response.get('public_key'),
                         'timestamp': response.get('timestamp'),
                         'nonce': response.get('nonce'),
-                        'payload': response.get('payload'),
+                        'payload': dict(unwrapped),
                         'signature': response.get('signature')
                     }
+                    return result
                 return unwrapped
 
             return response

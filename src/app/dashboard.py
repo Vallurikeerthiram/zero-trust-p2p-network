@@ -5,18 +5,27 @@ import os
 import sys
 import json
 import io
+import socket
+import uuid
 from streamlit_autorefresh import st_autorefresh
 
 # Add project root to sys.path
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..')))
 from src.core.p2p_node import P2PNode
 from src.discovery.stun_client import get_lan_ip
-from src.core.swarm_hub import register_node_port, unregister_node_port, get_free_port
+from src.core.swarm_hub import (
+    register_node_port,
+    unregister_node_port,
+    get_free_port,
+    sanitize_node_ident,
+)
 from src.core.device_registry import (
     get_device_fingerprint,
     parse_device_type,
     get_known_device,
-    register_device
+    register_device,
+    load_devices,
+    save_devices
 )
 
 try:
@@ -25,28 +34,56 @@ try:
 except ImportError:
     HAS_QRCODE = False
 
-st.set_page_config(page_title="Zero-Trust P2P", layout="wide")
+st.set_page_config(page_title="Zero-Trust P2P (Local Swarm)", layout="wide")
 
-# Refresh the UI every 2.5 seconds dynamically
+# Determine Hub / Local Multi-Tab mode:
+# - If SWARM_HUB_MODE is explicitly set, honor it.
+# - Otherwise, if P2P_PORT is NOT explicitly passed (e.g. direct `streamlit run`), default to Local Hub Mode.
+_env_hub = os.environ.get("SWARM_HUB_MODE")
+if _env_hub is not None:
+    IS_HUB_MODE = _env_hub.lower() in ("1", "true", "yes")
+else:
+    IS_HUB_MODE = "P2P_PORT" not in os.environ
+
+IS_LOCAL_MODE = os.environ.get("LOCAL_HUB_MODE", "1").lower() in ("1", "true", "yes")
+
 # Refresh UI dynamically for active nodes (prevents typing disruption on join screen)
-IS_HUB_MODE_PRE = os.environ.get("SWARM_HUB_MODE", "0").lower() in ("1", "true", "yes")
-if not (IS_HUB_MODE_PRE and "session_node" not in st.session_state):
+if not (IS_HUB_MODE and "session_node" not in st.session_state):
     st_autorefresh(interval=2500, key="p2p_refresh")
 
 PORT = int(os.environ.get("P2P_PORT", 8000))
 NODE_NAME = os.environ.get("P2P_USERNAME") or os.environ.get("NODE_NAME", "")
-ident = NODE_NAME if NODE_NAME else str(PORT)
+ident = sanitize_node_ident(NODE_NAME) if NODE_NAME else str(PORT)
 
-HOST = os.environ.get("P2P_HOST", "127.0.0.1")
-ADVERTISE_HOST = os.environ.get("P2P_ADVERTISE_HOST")
-ENABLE_DISCOVERY = os.environ.get("P2P_ENABLE_DISCOVERY", os.environ.get("AUTO_DISCOVERY", "0")).lower() in ("1", "true", "yes")
+DEFAULT_HOST = "127.0.0.1" if IS_LOCAL_MODE else "0.0.0.0"
+HOST = os.environ.get("P2P_HOST", DEFAULT_HOST)
+ADVERTISE_HOST = os.environ.get("P2P_ADVERTISE_HOST", "127.0.0.1" if IS_LOCAL_MODE else None)
+ENABLE_DISCOVERY = os.environ.get(
+    "P2P_ENABLE_DISCOVERY",
+    os.environ.get("AUTO_DISCOVERY", "0" if IS_LOCAL_MODE else "1")
+).lower() in ("1", "true", "yes")
 TRACKER_URL = os.environ.get("P2P_TRACKER_URL") or os.environ.get("BOOTSTRAP_TRACKER_URL")
 BEACON_PORT = int(os.environ.get("P2P_BEACON_PORT", 50050))
-IS_HUB_MODE = os.environ.get("SWARM_HUB_MODE", "0").lower() in ("1", "true", "yes")
 ST_SERVER_PORT = int(os.environ.get("STREAMLIT_PORT", "8500"))
 
 DB_PATH = f"reputation_{ident}.db"
 STORAGE_DIR = os.environ.get("STORAGE_DIR", f"node_data_{ident}")
+
+
+@st.cache_resource
+def get_local_nodes_registry():
+    """Process-wide registry mapping per-tab tokens to active local P2PNode instances."""
+    return {"lock": threading.Lock(), "nodes": {}}
+
+
+def _next_default_local_name(active_nodes: dict) -> str:
+    """Suggest the next unused Node_N name for a new local browser tab."""
+    used = {entry.get("name", "").strip().lower() for entry in active_nodes.values()}
+    idx = 1
+    while f"node_{idx}" in used:
+        idx += 1
+    return f"Node_{idx}"
+
 
 @st.cache_resource
 def get_p2p_node(host, port, db_path, storage_dir, name, advertise_host=None, enable_discovery=False, tracker_url=None, beacon_port=50050):
@@ -68,129 +105,370 @@ def get_p2p_node(host, port, db_path, storage_dir, name, advertise_host=None, en
     threading.Thread(target=start_node_in_background, daemon=True).start()
     return node
 
-if IS_HUB_MODE:
-    # Extract Client IP, User-Agent, and Persistent Query Token
-    client_ip = getattr(st.context, "ip_address", None)
-    if not client_ip and hasattr(st, "context") and hasattr(st.context, "headers"):
-        client_ip = (
-            st.context.headers.get("x-forwarded-for", "").split(",")[0].strip()
-            or st.context.headers.get("remote-addr")
-        )
-    if not client_ip:
-        client_ip = "127.0.0.1"
 
-    user_agent = ""
-    if hasattr(st, "context") and hasattr(st.context, "headers"):
-        user_agent = st.context.headers.get("user-agent", "")
+def get_unique_active_peers(node):
+    """
+    Returns a deduplicated list of active external peers connected to this node.
+    - Purges dead / closed peer ports from node.peers
+    - Filters out self (node.peer_id)
+    - Deduplicates across loopback (127.0.0.1 / ::1) and LAN IP addresses
+    - In local multi-tab mode, deduplicates strictly by peer_id so all local tabs remain visible
+    """
+    loopback_ips = ("127.0.0.1", "localhost", "::1", "0:0:0:0:0:0:0:1", "unknown")
+    devices_db = load_devices() if (IS_HUB_MODE and not IS_LOCAL_MODE) else {}
+    peer_to_device = {}
+    for dev_k, rec in devices_db.items():
+        if isinstance(rec, dict) and rec.get("peer_id"):
+            peer_to_device[rec["peer_id"]] = rec.get("client_ip") or dev_k
 
-    dev_token = st.query_params.get("dev", "")
-    device_key = get_device_fingerprint(client_ip, user_agent, token=dev_token)
-    known_record = get_known_device(device_key)
-    detected_dev_type = parse_device_type(user_agent)
+    self_peer_id = getattr(node, "peer_id", "")
+    unique_peers = {}
 
-    # Auto-resume session if device is already known and user hasn't explicitly clicked switch user
-    if "session_node" not in st.session_state and known_record and not st.session_state.get("switch_user", False):
-        clean_name = known_record["username"]
-        session_port = get_free_port(8020, 8950)
-        register_node_port(session_port)
-        s_storage = f"node_data_{clean_name}"
-        os.makedirs(s_storage, exist_ok=True)
-        s_db = f"reputation_{clean_name}.db"
+    # Prune closed / disconnected local ports from node.peers
+    for p_key in list(node.peers.keys()):
+        p_host = p_key[0] if isinstance(p_key, (tuple, list)) else str(p_key)
+        p_port = p_key[1] if isinstance(p_key, (tuple, list)) else 0
+        if p_port and (p_host in ("127.0.0.1", "localhost", "0.0.0.0", "::1") or p_host == ADVERTISE_HOST):
+            try:
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                    s.settimeout(0.04)
+                    if s.connect_ex(('127.0.0.1', p_port)) != 0:
+                        del node.peers[p_key]
+                        continue
+            except Exception:
+                pass
 
-        s_node = P2PNode(
-            host=HOST,
-            port=session_port,
-            db_path=s_db,
-            storage_dir=s_storage,
-            node_name=clean_name,
-            advertise_host=ADVERTISE_HOST,
-            enable_discovery=ENABLE_DISCOVERY,
-            tracker_url=TRACKER_URL,
-            beacon_port=BEACON_PORT
-        )
-        def run_s_node_known():
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
-            loop.run_until_complete(s_node.start_server())
-        threading.Thread(target=run_s_node_known, daemon=True).start()
+    for p_key, p_val in list(node.peers.items()):
+        p_host = p_key[0] if isinstance(p_key, (tuple, list)) else str(p_key)
+        p_port = p_key[1] if isinstance(p_key, (tuple, list)) else 0
 
-        st.session_state["session_node"] = s_node
-        st.session_state["session_port"] = session_port
-        st.session_state["session_name"] = clean_name
-        st.session_state["session_storage"] = s_storage
-        st.session_state["device_key"] = device_key
-        st.query_params["dev"] = device_key
-        st.rerun()
-
-    if "session_node" not in st.session_state:
-        st.title("🛡️ Zero-Trust P2P Swarm Hub")
-        st.markdown("##### Instant Encrypted File Sharing across Phones & Laptops")
-
-        if known_record:
-            st.success(f"📱 Recognized Device: **{known_record['device_type']}** (`{client_ip}`) — Last used by **{known_record['username']}**")
+        if isinstance(p_val, dict):
+            p_id = str(p_val.get("peer_id") or p_val.get("id") or "")
+            raw_name = str(p_val.get("username") or p_val.get("node_name") or p_val.get("name") or p_val.get("sender_name") or "")
+        elif isinstance(p_val, (tuple, list)):
+            p_id = str(p_val[0]) if len(p_val) > 0 else ""
+            raw_name = str(p_val[1]) if len(p_val) > 1 else ""
         else:
-            st.info(f"✨ **New Device Detected:** {detected_dev_type} (`{client_ip}`). Enter your name to join:")
+            p_id = str(p_val)
+            raw_name = ""
 
-        lan_ip = get_lan_ip()
-        invite_url = f"http://{lan_ip}:{ST_SERVER_PORT}"
+        if not p_id or p_id == self_peer_id:
+            continue
 
-        col_j1, col_j2 = st.columns([3, 2])
-        with col_j1:
-            with st.form("hub_join_form"):
-                default_name = known_record["username"] if known_record else (NODE_NAME if NODE_NAME else "")
-                user_input = st.text_input("Enter your Name / Handle:", value=default_name, placeholder="e.g. Host, Keerthi, Rahul")
-                join_submitted = st.form_submit_button("🚀 Enter Network Now", type="primary", use_container_width=True)
-                if join_submitted:
-                    clean_name = user_input.strip() if user_input else f"Peer_{os.urandom(2).hex()}"
-                    session_port = get_free_port(8020, 8950)
-                    register_node_port(session_port)
-                    s_storage = f"node_data_{clean_name}"
-                    os.makedirs(s_storage, exist_ok=True)
-                    s_db = f"reputation_{clean_name}.db"
+        dev_ip = peer_to_device.get(p_id)
+        if dev_ip in loopback_ips and p_id == self_peer_id:
+            continue
 
-                    s_node = P2PNode(
-                        host=HOST,
-                        port=session_port,
-                        db_path=s_db,
-                        storage_dir=s_storage,
-                        node_name=clean_name,
-                        advertise_host=ADVERTISE_HOST,
-                        enable_discovery=ENABLE_DISCOVERY,
-                        tracker_url=TRACKER_URL,
-                        beacon_port=BEACON_PORT
-                    )
-                    def run_s_node():
-                        loop = asyncio.new_event_loop()
-                        asyncio.set_event_loop(loop)
-                        loop.run_until_complete(s_node.start_server())
-                    threading.Thread(target=run_s_node, daemon=True).start()
+        clean_name = raw_name if (raw_name and raw_name.strip() and raw_name != "Unknown") else f"Node_{p_port}"
 
-                    register_device(device_key, clean_name, client_ip=client_ip, user_agent=user_agent, peer_port=session_port, peer_id=s_node.peer_id)
-                    st.query_params["dev"] = device_key
+        # Deduplication key: in local mode always key by peer_id so multiple tabs on localhost never merge
+        if not IS_LOCAL_MODE and dev_ip and dev_ip not in loopback_ips:
+            dedup_key = f"dev_{dev_ip}"
+        else:
+            dedup_key = f"pid_{p_id}"
 
-                    st.session_state["session_node"] = s_node
-                    st.session_state["session_port"] = session_port
-                    st.session_state["session_name"] = clean_name
-                    st.session_state["session_storage"] = s_storage
-                    st.session_state["device_key"] = device_key
-                    st.session_state.pop("switch_user", None)
-                    st.rerun()
+        if dedup_key not in unique_peers:
+            unique_peers[dedup_key] = {
+                "host": p_host,
+                "port": p_port,
+                "peer_id": p_id,
+                "username": clean_name
+            }
+        else:
+            existing = unique_peers[dedup_key]
+            if existing["host"] in ("127.0.0.1", "localhost") and p_host not in ("127.0.0.1", "localhost"):
+                existing["host"] = p_host
+            if existing["username"].startswith("Node_") and not clean_name.startswith("Node_"):
+                existing["username"] = clean_name
+            if p_port:
+                existing["port"] = p_port
 
-        with col_j2:
-            if HAS_QRCODE:
-                st.caption("📲 **Scan with Phone to Join:**")
-                qr_img = qrcode.make(invite_url)
-                buf = io.BytesIO()
-                qr_img.save(buf, format="PNG")
-                st.image(buf.getvalue(), width=220)
-                st.markdown(f"**Direct Link:** `{invite_url}`")
+    return list(unique_peers.values())
 
+
+if IS_HUB_MODE:
+    local_registry = get_local_nodes_registry()
+
+    # Handle user who explicitly left the network in this tab
+    if st.session_state.get("has_exited_network", False):
+        st.title("🛡️ Zero-Trust P2P — Local Multi-Tab Swarm")
+        st.info("👋 This tab's node has been stopped and removed from the local swarm.")
+        if st.button("🚀 Start a New Node in This Tab", type="primary"):
+            st.session_state.pop("has_exited_network", None)
+            st.session_state.pop("pending_tab_token", None)
+            st.query_params.clear()
+            st.rerun()
         st.stop()
+
+    if IS_LOCAL_MODE:
+        url_token = str(st.query_params.get("dev", "") or "").strip()
+        autostart_name = str(st.query_params.get("autostart", "") or "").strip()
+
+        def _launch_local_tab_node(tab_tok: str, requested_name: str):
+            """Atomically allocate port, start P2PNode, and register this tab in local_registry."""
+            clean_name = (requested_name or "").strip()
+            safe_ident = sanitize_node_ident(clean_name)
+            with local_registry["lock"]:
+                for existing_tok, entry in local_registry["nodes"].items():
+                    if (
+                        entry.get("name", "").strip().lower() == clean_name.lower()
+                        or entry.get("ident", "").lower() == safe_ident.lower()
+                    ):
+                        return False, existing_tok, entry
+
+                session_port = get_free_port(8020, 8950)
+                register_node_port(session_port)
+                s_storage = f"node_data_{safe_ident}"
+                os.makedirs(s_storage, exist_ok=True)
+                s_db = f"reputation_{safe_ident}.db"
+
+                s_node = P2PNode(
+                    host="127.0.0.1",
+                    port=session_port,
+                    db_path=s_db,
+                    storage_dir=s_storage,
+                    node_name=clean_name,
+                    advertise_host="127.0.0.1",
+                    enable_discovery=False,
+                    tracker_url=None,
+                    beacon_port=BEACON_PORT
+                )
+                def run_s_node_local():
+                    loop = asyncio.new_event_loop()
+                    asyncio.set_event_loop(loop)
+                    loop.run_until_complete(s_node.start_server())
+                threading.Thread(target=run_s_node_local, daemon=True).start()
+
+                entry = {
+                    "node": s_node,
+                    "port": session_port,
+                    "name": clean_name,
+                    "ident": safe_ident,
+                    "storage": s_storage,
+                    "db": s_db,
+                }
+                local_registry["nodes"][tab_tok] = entry
+                return True, tab_tok, entry
+
+        # Reattach existing tab session after browser refresh (F5) if token is still active
+        if "session_node" not in st.session_state and url_token:
+            with local_registry["lock"]:
+                existing_entry = local_registry["nodes"].get(url_token)
+            if existing_entry is not None:
+                st.session_state["session_node"] = existing_entry["node"]
+                st.session_state["session_port"] = existing_entry["port"]
+                st.session_state["session_name"] = existing_entry["name"]
+                st.session_state["session_storage"] = existing_entry["storage"]
+                st.session_state["device_key"] = url_token
+                st.rerun()
+
+        # Auto-launch node immediately when opened with ?autostart=Node_X
+        if "session_node" not in st.session_state and autostart_name:
+            if "pending_tab_token" not in st.session_state:
+                st.session_state["pending_tab_token"] = f"local_{uuid.uuid4().hex[:10]}"
+            tab_token = st.session_state["pending_tab_token"]
+            created, resolved_tok, entry = _launch_local_tab_node(tab_token, autostart_name)
+            st.query_params.clear()
+            st.query_params["dev"] = resolved_tok
+            st.session_state["session_node"] = entry["node"]
+            st.session_state["session_port"] = entry["port"]
+            st.session_state["session_name"] = entry["name"]
+            st.session_state["session_storage"] = entry["storage"]
+            st.session_state["device_key"] = resolved_tok
+            st.session_state.pop("pending_tab_token", None)
+            st.rerun()
+
+        if "session_node" not in st.session_state:
+            st.title("🛡️ Zero-Trust P2P — Local Multi-Tab Swarm")
+            st.markdown("##### Run independent P2P nodes locally — each browser tab acts as its own Zero-Trust peer.")
+
+            with local_registry["lock"]:
+                active_snapshot = dict(local_registry["nodes"])
+
+            if "pending_tab_token" not in st.session_state:
+                st.session_state["pending_tab_token"] = f"local_{uuid.uuid4().hex[:10]}"
+            tab_token = st.session_state["pending_tab_token"]
+
+            col_j1, col_j2 = st.columns([3, 2])
+            with col_j1:
+                suggested_name = _next_default_local_name(active_snapshot)
+                with st.form("hub_join_form"):
+                    user_input = st.text_input(
+                        "Enter Node Name / Handle for this Tab:",
+                        value=suggested_name,
+                        placeholder="e.g. Node_1, Node_2, Alice, Bob"
+                    )
+                    join_submitted = st.form_submit_button(
+                        "🚀 Launch Node in This Tab",
+                        type="primary",
+                        use_container_width=True
+                    )
+                    if join_submitted:
+                        clean_name = (user_input or "").strip() or suggested_name
+                        created, resolved_tok, entry = _launch_local_tab_node(tab_token, clean_name)
+
+                        if not created:
+                            st.error(f"⚠️ Node `{clean_name}` is already running in another tab. Choose a unique name (e.g. `{suggested_name}`).")
+                        else:
+                            st.query_params["dev"] = resolved_tok
+                            st.session_state["session_node"] = entry["node"]
+                            st.session_state["session_port"] = entry["port"]
+                            st.session_state["session_name"] = entry["name"]
+                            st.session_state["session_storage"] = entry["storage"]
+                            st.session_state["device_key"] = resolved_tok
+                            st.session_state.pop("pending_tab_token", None)
+                            st.rerun()
+
+            with col_j2:
+                st.subheader(f"🖥️ Active Local Nodes ({len(active_snapshot)})")
+                if not active_snapshot:
+                    st.info("No nodes running yet. Start **Node_1** here, then open another tab at the same URL for **Node_2**!")
+                else:
+                    for tok, entry in active_snapshot.items():
+                        n_name = entry["name"]
+                        n_port = entry["port"]
+                        st.markdown(f"- 🟢 **{n_name}** (`127.0.0.1:{n_port}`) — [Open Tab](/?dev={tok})")
+                    st.caption("💡 Each tab runs an isolated RSA identity, local storage folder, and SQLite reputation DB.")
+
+            st.stop()
+        else:
+            node = st.session_state["session_node"]
+            PORT = st.session_state["session_port"]
+            NODE_NAME = st.session_state["session_name"]
+            STORAGE_DIR = st.session_state["session_storage"]
     else:
-        node = st.session_state["session_node"]
-        PORT = st.session_state["session_port"]
-        NODE_NAME = st.session_state["session_name"]
-        STORAGE_DIR = st.session_state["session_storage"]
+        # Remote Wi-Fi Hub Mode (non-local)
+        client_ip = getattr(st.context, "ip_address", None)
+        if not client_ip and hasattr(st, "context") and hasattr(st.context, "headers"):
+            client_ip = (
+                st.context.headers.get("x-forwarded-for", "").split(",")[0].strip()
+                or st.context.headers.get("remote-addr")
+            )
+        if not client_ip:
+            client_ip = "127.0.0.1"
+
+        user_agent = ""
+        if hasattr(st, "context") and hasattr(st.context, "headers"):
+            user_agent = st.context.headers.get("user-agent", "")
+
+        if client_ip and client_ip not in ("127.0.0.1", "localhost", "::1", "unknown"):
+            device_key = f"ip_{client_ip.replace('.', '_')}"
+        else:
+            dev_token = st.query_params.get("dev", "")
+            device_key = get_device_fingerprint(client_ip, user_agent, token=dev_token)
+
+        known_record = get_known_device(device_key)
+        if not known_record and client_ip and client_ip not in ("127.0.0.1", "localhost", "::1", "unknown"):
+            all_devs = load_devices()
+            for k, rec in all_devs.items():
+                if isinstance(rec, dict) and rec.get("client_ip") == client_ip:
+                    known_record = rec
+                    break
+
+        detected_dev_type = parse_device_type(user_agent)
+
+        if "session_node" not in st.session_state and known_record and not st.session_state.get("has_exited_network", False):
+            clean_name = known_record["username"]
+            session_port = get_free_port(8020, 8950)
+            register_node_port(session_port)
+            s_storage = f"node_data_{clean_name}"
+            os.makedirs(s_storage, exist_ok=True)
+            s_db = f"reputation_{clean_name}.db"
+
+            s_node = P2PNode(
+                host=HOST,
+                port=session_port,
+                db_path=s_db,
+                storage_dir=s_storage,
+                node_name=clean_name,
+                advertise_host=ADVERTISE_HOST,
+                enable_discovery=ENABLE_DISCOVERY,
+                tracker_url=TRACKER_URL,
+                beacon_port=BEACON_PORT
+            )
+            def run_s_node_known():
+                loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(loop)
+                loop.run_until_complete(s_node.start_server())
+            threading.Thread(target=run_s_node_known, daemon=True).start()
+
+            st.session_state["session_node"] = s_node
+            st.session_state["session_port"] = session_port
+            st.session_state["session_name"] = clean_name
+            st.session_state["session_storage"] = s_storage
+            st.session_state["device_key"] = device_key
+            st.query_params["dev"] = device_key
+            st.rerun()
+
+        if "session_node" not in st.session_state:
+            st.title("🛡️ Zero-Trust P2P Swarm Hub")
+            st.markdown("##### Instant Encrypted File Sharing across Phones & Laptops")
+
+            if known_record:
+                st.success(f"📱 Recognized Device: **{known_record['device_type']}** (`{client_ip}`) — Last used by **{known_record['username']}**")
+            else:
+                st.info(f"✨ **New Device Detected:** {detected_dev_type} (`{client_ip}`). Enter your name to join:")
+
+            lan_ip = get_lan_ip()
+            invite_url = f"http://{lan_ip}:{ST_SERVER_PORT}"
+
+            col_j1, col_j2 = st.columns([3, 2])
+            with col_j1:
+                with st.form("hub_join_form"):
+                    default_name = known_record["username"] if known_record else (NODE_NAME if NODE_NAME else "")
+                    user_input = st.text_input("Enter your Name / Handle:", value=default_name, placeholder="e.g. Host, Keerthi, Rahul")
+                    join_submitted = st.form_submit_button("🚀 Enter Network Now", type="primary", use_container_width=True)
+                    if join_submitted:
+                        clean_name = user_input.strip() if user_input else f"Peer_{os.urandom(2).hex()}"
+                        session_port = get_free_port(8020, 8950)
+                        register_node_port(session_port)
+                        s_storage = f"node_data_{clean_name}"
+                        os.makedirs(s_storage, exist_ok=True)
+                        s_db = f"reputation_{clean_name}.db"
+
+                        s_node = P2PNode(
+                            host=HOST,
+                            port=session_port,
+                            db_path=s_db,
+                            storage_dir=s_storage,
+                            node_name=clean_name,
+                            advertise_host=ADVERTISE_HOST,
+                            enable_discovery=ENABLE_DISCOVERY,
+                            tracker_url=TRACKER_URL,
+                            beacon_port=BEACON_PORT
+                        )
+                        def run_s_node():
+                            loop = asyncio.new_event_loop()
+                            asyncio.set_event_loop(loop)
+                            loop.run_until_complete(s_node.start_server())
+                        threading.Thread(target=run_s_node, daemon=True).start()
+
+                        register_device(device_key, clean_name, client_ip=client_ip, user_agent=user_agent, peer_port=session_port, peer_id=s_node.peer_id)
+                        st.query_params["dev"] = device_key
+
+                        st.session_state["session_node"] = s_node
+                        st.session_state["session_port"] = session_port
+                        st.session_state["session_name"] = clean_name
+                        st.session_state["session_storage"] = s_storage
+                        st.session_state["device_key"] = device_key
+                        st.session_state.pop("switch_user", None)
+                        st.rerun()
+
+            with col_j2:
+                if HAS_QRCODE:
+                    st.caption("📲 **Scan with Phone to Join:**")
+                    qr_img = qrcode.make(invite_url)
+                    buf = io.BytesIO()
+                    qr_img.save(buf, format="PNG")
+                    st.image(buf.getvalue(), width=220)
+                    st.markdown(f"**Direct Link:** `{invite_url}`")
+
+            st.stop()
+        else:
+            node = st.session_state["session_node"]
+            PORT = st.session_state["session_port"]
+            NODE_NAME = st.session_state["session_name"]
+            STORAGE_DIR = st.session_state["session_storage"]
 else:
     node = get_p2p_node(
         HOST, PORT, DB_PATH, STORAGE_DIR, NODE_NAME,
@@ -236,21 +514,50 @@ with st.sidebar:
     st.caption(f"Full Peer ID: `{node.peer_id}`")
 
     if IS_HUB_MODE and "session_node" in st.session_state:
-        if st.button("🔄 Switch User / Identity", use_container_width=True):
-            st.session_state["switch_user"] = True
-            node.stop()
-            unregister_node_port(PORT)
-            del st.session_state["session_node"]
-            st.rerun()
+        if IS_LOCAL_MODE:
+            st.divider()
+            st.link_button(
+                "➕ Open New Node Tab",
+                f"http://localhost:{ST_SERVER_PORT}",
+                type="primary",
+                use_container_width=True
+            )
+            local_reg = get_local_nodes_registry()
+            with local_reg["lock"]:
+                reg_items = list(local_reg["nodes"].items())
+            if reg_items:
+                st.caption(f"**Active Local Tabs ({len(reg_items)}):**")
+                cur_tok = st.session_state.get("device_key")
+                for tok, entry in reg_items:
+                    tag = " *(this tab)*" if tok == cur_tok else f" — [Open](/?dev={tok})"
+                    st.markdown(f"- 🟢 **{entry['name']}** `:{entry['port']}`{tag}")
+            st.divider()
 
         if st.button("🔴 Exit Network / Leave", use_container_width=True, type="secondary"):
             node.stop()
             unregister_node_port(PORT)
-            del st.session_state["session_node"]
+            dev_k = st.session_state.get("device_key")
+            if IS_LOCAL_MODE:
+                local_reg = get_local_nodes_registry()
+                with local_reg["lock"]:
+                    if dev_k in local_reg["nodes"]:
+                        del local_reg["nodes"][dev_k]
+            elif dev_k:
+                devs = load_devices()
+                if dev_k in devs:
+                    del devs[dev_k]
+                    save_devices(devs)
+                for dk, dv in list(devs.items()):
+                    if isinstance(dv, dict) and dv.get("peer_id") == getattr(node, "peer_id", None):
+                        del devs[dk]
+                        save_devices(devs)
+            st.query_params.clear()
+            st.session_state["has_exited_network"] = True
+            st.session_state.pop("session_node", None)
             st.toast("👋 You have left the network.")
             st.rerun()
 
-    if HAS_QRCODE:
+    if HAS_QRCODE and not IS_LOCAL_MODE:
         with st.expander("📲 Invite Phone / Laptop", expanded=False):
             lan_ip = get_lan_ip()
             invite_url = f"http://{lan_ip}:{ST_SERVER_PORT}"
@@ -268,7 +575,8 @@ tab_host, tab_peer = st.tabs(["👑 Swarm Server & Host Command Center", "📁 P
 with tab_host:
     # 1. Host KPI Metrics Bar
     m_col1, m_col2, m_col3, m_col4 = st.columns(4)
-    active_peers_count = len(node.peers)
+    active_peers_list = get_unique_active_peers(node)
+    active_peers_count = len(active_peers_list)
     total_files_count = len(node.get_network_files()) + len(node.available_files)
     alerts_count = len(node.security_alerts)
     lan_ip = get_lan_ip()
@@ -283,7 +591,10 @@ with tab_host:
         else:
             st.metric("🚨 Byzantine Incidents", f"{alerts_count} Alerts", delta="Quarantine Active", delta_color="inverse")
     with m_col4:
-        st.metric("🌐 Host Wi-Fi Gateway", f"{lan_ip}:{ST_SERVER_PORT}")
+        if IS_LOCAL_MODE:
+            st.metric("🖥️ Local Swarm Gateway", f"localhost:{ST_SERVER_PORT}")
+        else:
+            st.metric("🌐 Host Wi-Fi Gateway", f"{lan_ip}:{ST_SERVER_PORT}")
 
     st.markdown("---")
 
@@ -291,45 +602,22 @@ with tab_host:
 
     with host_left:
         st.subheader("🖥️ Live Connected Devices & Peer Roster")
-        st.caption("All phones, tablets, and computers currently active in your zero-trust swarm:")
-
-        # Deduplicate peers by cryptographic peer_id (prevents duplicate loopback entries)
-        unique_host_peers = {}
-        for p_key, p_val in node.peers.items():
-            p_host = p_key[0] if isinstance(p_key, (tuple, list)) else str(p_key)
-            p_port = p_key[1] if isinstance(p_key, (tuple, list)) else 0
-            if isinstance(p_val, (tuple, list)):
-                p_id = p_val[0]
-                p_name = p_val[1] if len(p_val) > 1 and p_val[1] != "Unknown" else f"Node_{p_port}"
-            elif isinstance(p_val, dict):
-                p_id = p_val.get("peer_id", "")
-                p_name = p_val.get("username") or p_val.get("node_name") or f"Node_{p_port}"
-            else:
-                p_id = str(p_val)
-                p_name = f"Node_{p_port}"
-            if not p_id or p_id == node.peer_id:
-                continue
-            existing = unique_host_peers.get(p_id)
-            if not existing:
-                unique_host_peers[p_id] = (p_host, p_port, p_id, p_name)
-            elif existing[0] in ("127.0.0.1", "localhost") and p_host not in ("127.0.0.1", "localhost"):
-                unique_host_peers[p_id] = (p_host, p_port, p_id, p_name)
-        active_peers_list = list(unique_host_peers.values())
-        if not active_peers_list:
-            st.info("👋 No external devices connected yet. Friends on your Wi-Fi can scan the QR code on the right to join!")
+        if IS_LOCAL_MODE:
+            st.caption("All local node tabs currently connected to this Zero-Trust swarm:")
         else:
-            for p_key, p_val in active_peers_list:
-                p_host = p_key[0] if isinstance(p_key, (tuple, list)) else str(p_key)
-                p_port = p_key[1] if isinstance(p_key, (tuple, list)) else 0
-                if isinstance(p_val, (tuple, list)):
-                    p_id = p_val[0]
-                    p_name = p_val[1] if len(p_val) > 1 and p_val[1] != "Unknown" else f"Node_{p_port}"
-                elif isinstance(p_val, dict):
-                    p_id = p_val.get("peer_id", "")
-                    p_name = p_val.get("username") or p_val.get("node_name") or f"Node_{p_port}"
-                else:
-                    p_id = str(p_val)
-                    p_name = f"Node_{p_port}"
+            st.caption("All phones, tablets, and computers currently active in your zero-trust swarm:")
+
+        if not active_peers_list:
+            if IS_LOCAL_MODE:
+                st.info(f"👋 No other local nodes connected yet. Click **➕ Launch Another Node Tab** on the right (or open `http://localhost:{ST_SERVER_PORT}` in a new browser tab) to start Node 2!")
+            else:
+                st.info("👋 No external devices connected yet. Friends on your Wi-Fi can scan the QR code on the right to join!")
+        else:
+            for p_info in active_peers_list:
+                p_host = p_info["host"]
+                p_port = p_info["port"]
+                p_id = p_info["peer_id"]
+                p_name = p_info["username"]
 
                 trust = node.reputation.get_trust_score(p_id)
                 is_bl = node.reputation.is_blacklisted(p_id)
@@ -367,28 +655,55 @@ with tab_host:
                 )
 
     with host_right:
-        st.subheader("📲 Invite Phones & Laptops")
-        st.caption("Point any phone camera or laptop browser to this address:")
-        hub_url = f"http://{lan_ip}:{ST_SERVER_PORT}"
-        st.markdown(f"**Direct Link:** `{hub_url}`")
+        if IS_LOCAL_MODE:
+            st.subheader("🖥️ Local Multi-Tab Launcher")
+            st.caption("Open another browser tab to spin up an independent local peer:")
+            local_hub_url = f"http://localhost:{ST_SERVER_PORT}"
+            st.markdown(f"**New Node URL:** `{local_hub_url}`")
+            st.link_button("➕ Launch Another Node Tab", local_hub_url, type="primary", use_container_width=True)
 
-        if HAS_QRCODE:
-            qr_img = qrcode.make(hub_url)
-            buf = io.BytesIO()
-            qr_img.save(buf, format="PNG")
-            st.image(buf.getvalue(), caption="Scan with iPhone / Android Camera to Join", use_container_width=True)
+            local_reg = get_local_nodes_registry()
+            with local_reg["lock"]:
+                all_local = list(local_reg["nodes"].items())
+            if all_local:
+                st.markdown("**Running Node Tabs:**")
+                cur_tok = st.session_state.get("device_key")
+                for tok, entry in all_local:
+                    with st.container(border=True):
+                        badge = "🟢 *(This Tab)*" if tok == cur_tok else f"🔗 [Switch to Tab](/?dev={tok})"
+                        st.markdown(f"**{entry['name']}** &nbsp; `127.0.0.1:{entry['port']}` &nbsp; {badge}")
+                        st.caption(f"Storage: `{entry['storage']}/`")
 
-        st.info("💡 **Zero-Install Protocol:** Guests do not need Python or Git. They open the link, pick a username, and their device becomes an active peer instantly.")
+            st.info("💡 **Local Swarm Mesh:** Every tab auto-discovers and connects to all other local tabs over `127.0.0.1` via `swarm_registry.json` with zero Wi-Fi/IP setup.")
 
-        with st.expander("🌐 Host Network Interfaces", expanded=True):
-            st.markdown(f"**Local Interface:** `{node.host}:{node.port}`")
-            adv = getattr(node, "advertised_host", node.host)
-            st.markdown(f"**Advertised Host:** `{adv}:{node.port}`")
-            st.markdown(f"**Wi-Fi LAN IP:** `{lan_ip}`")
-            wan_ip = getattr(node, "wan_ip", None)
-            if wan_ip:
-                st.markdown(f"**Public WAN (STUN):** `{wan_ip}`")
-            st.markdown(f"**Discovery Beacons:** UDP `50050` {'✅ Active' if getattr(node, 'enable_discovery', False) else '⚪ Off'}")
+            with st.expander("🌐 Local Node Interfaces", expanded=True):
+                st.markdown(f"**Local Interface:** `{node.host}:{node.port}`")
+                adv = getattr(node, "advertised_host", node.host)
+                st.markdown(f"**Advertised Host:** `{adv}:{node.port}`")
+                st.markdown(f"**Mesh Sync:** Loopback `127.0.0.1` ✅ Active")
+        else:
+            st.subheader("📲 Invite Phones & Laptops")
+            st.caption("Point any phone camera or laptop browser to this address:")
+            hub_url = f"http://{lan_ip}:{ST_SERVER_PORT}"
+            st.markdown(f"**Direct Link:** `{hub_url}`")
+
+            if HAS_QRCODE:
+                qr_img = qrcode.make(hub_url)
+                buf = io.BytesIO()
+                qr_img.save(buf, format="PNG")
+                st.image(buf.getvalue(), caption="Scan with iPhone / Android Camera to Join", use_container_width=True)
+
+            st.info("💡 **Zero-Install Protocol:** Guests do not need Python or Git. They open the link, pick a username, and their device becomes an active peer instantly.")
+
+            with st.expander("🌐 Host Network Interfaces", expanded=True):
+                st.markdown(f"**Local Interface:** `{node.host}:{node.port}`")
+                adv = getattr(node, "advertised_host", node.host)
+                st.markdown(f"**Advertised Host:** `{adv}:{node.port}`")
+                st.markdown(f"**Wi-Fi LAN IP:** `{lan_ip}`")
+                wan_ip = getattr(node, "wan_ip", None)
+                if wan_ip:
+                    st.markdown(f"**Public WAN (STUN):** `{wan_ip}`")
+                st.markdown(f"**Discovery Beacons:** UDP `50050` {'✅ Active' if getattr(node, 'enable_discovery', False) else '⚪ Off'}")
 
 with tab_peer:
     col1, col2, col3 = st.columns(3)
@@ -407,7 +722,7 @@ with tab_peer:
                 st.error(msg)
 
         # Manual Connect UI Form (F31)
-        with st.expander("🔗 Connect to Peer (Manual)", expanded=True):
+        with st.expander("🔗 Connect to Peer (Manual)", expanded=not IS_LOCAL_MODE):
             with st.form("manual_connect_form", clear_on_submit=False):
                 c_ip, c_port = st.columns([3, 2])
                 with c_ip:
@@ -421,7 +736,7 @@ with tab_peer:
                         "Peer Port",
                         min_value=1,
                         max_value=65535,
-                        value=5001,
+                        value=8020 if IS_LOCAL_MODE else 5001,
                         step=1,
                         help="Target peer listening port"
                     )
@@ -462,52 +777,16 @@ with tab_peer:
 
         st.write("Peers discovered in the swarm:")
     
-        # Deduplicate peers by cryptographic peer_id (prevents duplicate loopback entries)
-        unique_col_peers = {}
-        for peer_key, peer_val in node.peers.items():
-            if isinstance(peer_key, (tuple, list)) and len(peer_key) == 2:
-                peer_host, peer_port = peer_key[0], peer_key[1]
-            else:
-                peer_host, peer_port = str(peer_key), 0
-            if isinstance(peer_val, dict):
-                p_id = str(peer_val.get('peer_id') or peer_val.get('id') or "")
-                raw_name = str(peer_val.get('username') or peer_val.get('node_name') or peer_val.get('name') or peer_val.get('sender_name') or "")
-            elif isinstance(peer_val, (tuple, list)):
-                p_id = str(peer_val[0]) if len(peer_val) > 0 else ""
-                raw_name = str(peer_val[1]) if len(peer_val) > 1 else ""
-            else:
-                p_id = str(peer_val)
-                raw_name = ""
-            if not p_id or p_id == node.peer_id:
-                continue
-            peer_name = raw_name if (raw_name and raw_name.strip() and raw_name != "Unknown") else f"Node_{peer_port}"
-            existing = unique_col_peers.get(p_id)
-            if not existing:
-                unique_col_peers[p_id] = ((peer_host, peer_port), (p_id, peer_name))
-            elif existing[0][0] in ("127.0.0.1", "localhost") and peer_host not in ("127.0.0.1", "localhost"):
-                unique_col_peers[p_id] = ((peer_host, peer_port), (p_id, peer_name))
-        active_peers = list(unique_col_peers.values())  # [((host, port), (peer_id, peer_name)), ...]
-    
+        active_peers = get_unique_active_peers(node)
+
         if not active_peers:
             st.info("Searching for peers... (They will appear here automatically)")
         else:
-            for peer_key, peer_val in active_peers:
-                if isinstance(peer_key, (tuple, list)) and len(peer_key) == 2:
-                    peer_host, peer_port = peer_key[0], peer_key[1]
-                else:
-                    peer_host, peer_port = str(peer_key), 0
-
-                if isinstance(peer_val, dict):
-                    peer_id = str(peer_val.get('peer_id') or peer_val.get('id') or "")
-                    raw_name = str(peer_val.get('username') or peer_val.get('node_name') or peer_val.get('name') or peer_val.get('sender_name') or "")
-                elif isinstance(peer_val, (tuple, list)):
-                    peer_id = str(peer_val[0]) if len(peer_val) > 0 else ""
-                    raw_name = str(peer_val[1]) if len(peer_val) > 1 else ""
-                else:
-                    peer_id = str(peer_val)
-                    raw_name = ""
-
-                peer_name = raw_name if (raw_name and raw_name.strip() and raw_name != "Unknown") else f"Node_{peer_port}"
+            for p_info in active_peers:
+                peer_host = p_info["host"]
+                peer_port = p_info["port"]
+                peer_id = p_info["peer_id"]
+                peer_name = p_info["username"]
                 
                 trust_score = node.reputation.get_trust_score(peer_id)
                 is_blacklisted = node.reputation.is_blacklisted(peer_id)
@@ -592,7 +871,7 @@ with tab_peer:
                     corrupted_chunks = node.get_corrupted_chunks(f)
                     is_tampering = len(corrupted_chunks) > 0
                 
-                    status_badge = f"🚨 TAMPERING (Chunks: {sorted(list(corrupted_chunks))})" if is_tampering else "Normal"
+                    status_badge = f"🚨 TAMPERED (Chunks: {sorted(list(corrupted_chunks))})" if is_tampering else "Normal"
                     with st.expander(f"😈 Adversarial Mode [{status_badge}]"):
                         st.markdown("*Simulate an attacker by serving corrupted/poisoned chunks to peers:*")
                     
@@ -674,11 +953,25 @@ with tab_peer:
                     st.write(f"📄 **{fname}**")
                     st.caption(f"Merkle Root: `{expected_root[:16]}...` | Total Chunks: {total_chunks}")
                 
+                    # Deduplicate providers by peer_id so each distinct peer is listed once
+                    unique_prov_dict = {}
+                    for p in providers:
+                        p_host = p[0]
+                        p_port = p[1]
+                        p_id = p[2]
+                        p_name = p[3] if len(p) > 3 else f"Node_{p_port}"
+                        prov_key = p_id if p_id else f"{p_host}:{p_port}"
+                        if prov_key not in unique_prov_dict:
+                            unique_prov_dict[prov_key] = (p_host, p_port, p_id, p_name)
+                        elif unique_prov_dict[prov_key][0] in ("127.0.0.1", "localhost") and p_host not in ("127.0.0.1", "localhost"):
+                            unique_prov_dict[prov_key] = (p_host, p_port, p_id, p_name)
+                    deduped_providers = list(unique_prov_dict.values())
+
                     # Separate into healthy providers and quarantined providers
                     healthy_providers = []
                     quarantined_providers = []
                 
-                    for p in providers:
+                    for p in deduped_providers:
                         p_host, p_port, p_id, p_name = p[0], p[1], p[2], p[3]
                         if node.reputation.is_provider_quarantined(p_id, fname):
                             quarantined_providers.append(p)
