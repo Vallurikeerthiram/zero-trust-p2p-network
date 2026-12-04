@@ -202,6 +202,53 @@ if IS_HUB_MODE:
 
     if IS_LOCAL_MODE:
         url_token = str(st.query_params.get("dev", "") or "").strip()
+        autostart_name = str(st.query_params.get("autostart", "") or "").strip()
+
+        def _launch_local_tab_node(tab_tok: str, requested_name: str):
+            """Atomically allocate port, start P2PNode, and register this tab in local_registry."""
+            clean_name = (requested_name or "").strip()
+            safe_ident = sanitize_node_ident(clean_name)
+            with local_registry["lock"]:
+                for existing_tok, entry in local_registry["nodes"].items():
+                    if (
+                        entry.get("name", "").strip().lower() == clean_name.lower()
+                        or entry.get("ident", "").lower() == safe_ident.lower()
+                    ):
+                        return False, existing_tok, entry
+
+                session_port = get_free_port(8020, 8950)
+                register_node_port(session_port)
+                s_storage = f"node_data_{safe_ident}"
+                os.makedirs(s_storage, exist_ok=True)
+                s_db = f"reputation_{safe_ident}.db"
+
+                s_node = P2PNode(
+                    host="127.0.0.1",
+                    port=session_port,
+                    db_path=s_db,
+                    storage_dir=s_storage,
+                    node_name=clean_name,
+                    advertise_host="127.0.0.1",
+                    enable_discovery=False,
+                    tracker_url=None,
+                    beacon_port=BEACON_PORT
+                )
+                def run_s_node_local():
+                    loop = asyncio.new_event_loop()
+                    asyncio.set_event_loop(loop)
+                    loop.run_until_complete(s_node.start_server())
+                threading.Thread(target=run_s_node_local, daemon=True).start()
+
+                entry = {
+                    "node": s_node,
+                    "port": session_port,
+                    "name": clean_name,
+                    "ident": safe_ident,
+                    "storage": s_storage,
+                    "db": s_db,
+                }
+                local_registry["nodes"][tab_tok] = entry
+                return True, tab_tok, entry
 
         # Reattach existing tab session after browser refresh (F5) if token is still active
         if "session_node" not in st.session_state and url_token:
@@ -214,6 +261,22 @@ if IS_HUB_MODE:
                 st.session_state["session_storage"] = existing_entry["storage"]
                 st.session_state["device_key"] = url_token
                 st.rerun()
+
+        # Auto-launch node immediately when opened with ?autostart=Node_X
+        if "session_node" not in st.session_state and autostart_name:
+            if "pending_tab_token" not in st.session_state:
+                st.session_state["pending_tab_token"] = f"local_{uuid.uuid4().hex[:10]}"
+            tab_token = st.session_state["pending_tab_token"]
+            created, resolved_tok, entry = _launch_local_tab_node(tab_token, autostart_name)
+            st.query_params.clear()
+            st.query_params["dev"] = resolved_tok
+            st.session_state["session_node"] = entry["node"]
+            st.session_state["session_port"] = entry["port"]
+            st.session_state["session_name"] = entry["name"]
+            st.session_state["session_storage"] = entry["storage"]
+            st.session_state["device_key"] = resolved_tok
+            st.session_state.pop("pending_tab_token", None)
+            st.rerun()
 
         if "session_node" not in st.session_state:
             st.title("🛡️ Zero-Trust P2P — Local Multi-Tab Swarm")
@@ -242,57 +305,17 @@ if IS_HUB_MODE:
                     )
                     if join_submitted:
                         clean_name = (user_input or "").strip() or suggested_name
-                        safe_ident = sanitize_node_ident(clean_name)
+                        created, resolved_tok, entry = _launch_local_tab_node(tab_token, clean_name)
 
-                        with local_registry["lock"]:
-                            dup_name = any(
-                                entry.get("name", "").strip().lower() == clean_name.lower()
-                                or entry.get("ident", "").lower() == safe_ident.lower()
-                                for entry in local_registry["nodes"].values()
-                            )
-
-                        if dup_name:
+                        if not created:
                             st.error(f"⚠️ Node `{clean_name}` is already running in another tab. Choose a unique name (e.g. `{suggested_name}`).")
                         else:
-                            session_port = get_free_port(8020, 8950)
-                            register_node_port(session_port)
-                            s_storage = f"node_data_{safe_ident}"
-                            os.makedirs(s_storage, exist_ok=True)
-                            s_db = f"reputation_{safe_ident}.db"
-
-                            s_node = P2PNode(
-                                host="127.0.0.1",
-                                port=session_port,
-                                db_path=s_db,
-                                storage_dir=s_storage,
-                                node_name=clean_name,
-                                advertise_host="127.0.0.1",
-                                enable_discovery=False,
-                                tracker_url=None,
-                                beacon_port=BEACON_PORT
-                            )
-                            def run_s_node_local():
-                                loop = asyncio.new_event_loop()
-                                asyncio.set_event_loop(loop)
-                                loop.run_until_complete(s_node.start_server())
-                            threading.Thread(target=run_s_node_local, daemon=True).start()
-
-                            with local_registry["lock"]:
-                                local_registry["nodes"][tab_token] = {
-                                    "node": s_node,
-                                    "port": session_port,
-                                    "name": clean_name,
-                                    "ident": safe_ident,
-                                    "storage": s_storage,
-                                    "db": s_db,
-                                }
-
-                            st.query_params["dev"] = tab_token
-                            st.session_state["session_node"] = s_node
-                            st.session_state["session_port"] = session_port
-                            st.session_state["session_name"] = clean_name
-                            st.session_state["session_storage"] = s_storage
-                            st.session_state["device_key"] = tab_token
+                            st.query_params["dev"] = resolved_tok
+                            st.session_state["session_node"] = entry["node"]
+                            st.session_state["session_port"] = entry["port"]
+                            st.session_state["session_name"] = entry["name"]
+                            st.session_state["session_storage"] = entry["storage"]
+                            st.session_state["device_key"] = resolved_tok
                             st.session_state.pop("pending_tab_token", None)
                             st.rerun()
 

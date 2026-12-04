@@ -117,12 +117,13 @@ def main():
 
     if proc.poll() is None:
         for i in range(tabs):
+            tab_url = f"{local_url}/?autostart=Node_{i + 1}"
             try:
-                webbrowser.open_new_tab(local_url)
+                webbrowser.open_new_tab(tab_url)
             except Exception:
                 pass
             if i + 1 < tabs:
-                time.sleep(0.4)
+                time.sleep(0.6)
 
     print(f"\n[+] Local Swarm is active at {local_url}. Press Ctrl+C in this terminal to stop all nodes.\n")
 
